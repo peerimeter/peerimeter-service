@@ -19,7 +19,9 @@ intended for local development and single-process deployments. The single
 stores all four document types in JSONB and applies versioned Goose SQL
 migrations on startup by default. Set `PEERIMETER_AUTO_MIGRATE=false` to disable
 startup migrations, then run `peerimeter-service migrate` (or `make migrate` for
-local development) to apply them explicitly. Start the HTTP service with the
+local development) to apply them explicitly. The embedded migration files are
+in [`internal/postgresstore/migrations`](internal/postgresstore/migrations).
+Start the HTTP service with the
 `serve` command. Transactions protect network CIDR checks and concurrent
 address allocation. PostgreSQL migration 002 enables Row Level Security on
 the public service tables and Goose migration metadata table. It adds no
@@ -276,7 +278,14 @@ token. Requests and responses use JSON. Config and registration documents use
 stores and returns that document. Creating a network requires a canonical
 private IPv4 CIDR from `/8` through `/30`. The CIDR must not overlap another
 managed network. Agent registrations may include `agent_cli_version`; the
-service preserves it in registered peer documents for dashboard display.
+service preserves it in registered peer documents for dashboard display. A
+non-empty `public_endpoint` must be unique among the network's other node
+registrations. A collision returns HTTP `409` with
+`{"code":"public_endpoint_conflict"}` so an agent can retry endpoint
+discovery using another WireGuard listen port. PostgreSQL also enforces this
+with a partial unique index; existing duplicate endpoints must be resolved
+before applying that migration. Registrations without a public endpoint are
+not subject to the uniqueness rule.
 
 ### Usage examples
 

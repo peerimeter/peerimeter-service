@@ -20,14 +20,15 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("configuration not found")
-	ErrInvalidID      = errors.New("network or node ID is invalid")
-	ErrExists         = errors.New("network already exists")
-	ErrNoAddress      = noderegistration.ErrNoAddress
-	ErrNodeConflict   = noderegistration.ErrNodeConflict
-	ErrDuplicateKey   = noderegistration.ErrDuplicateKey
-	ErrCIDROverlap    = errors.New("network CIDR overlaps another network")
-	ErrInvalidNetwork = errors.New("network configuration is invalid")
+	ErrNotFound          = errors.New("configuration not found")
+	ErrInvalidID         = errors.New("network or node ID is invalid")
+	ErrExists            = errors.New("network already exists")
+	ErrNoAddress         = noderegistration.ErrNoAddress
+	ErrNodeConflict      = noderegistration.ErrNodeConflict
+	ErrDuplicateKey      = noderegistration.ErrDuplicateKey
+	ErrDuplicateEndpoint = noderegistration.ErrDuplicateEndpoint
+	ErrCIDROverlap       = errors.New("network CIDR overlaps another network")
+	ErrInvalidNetwork    = errors.New("network configuration is invalid")
 )
 
 type operationKind uint8

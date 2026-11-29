@@ -482,13 +482,16 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 		value[0] = first
 		return base64.StdEncoding.EncodeToString(value)
 	}
-	register := func(nodeID string, publicKey string) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(nodeRegistration{Version: 1, PublicKey: publicKey, ListenPort: 51820, PrimaryInterface: "eth0", LocalAddresses: []string{"192.168.1.12/24"}})
+	registerEndpoint := func(nodeID string, publicKey, endpoint string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(nodeRegistration{Version: 1, PublicKey: publicKey, ListenPort: 51820, PrimaryInterface: "eth0", LocalAddresses: []string{"192.168.1.12/24"}, PublicEndpoint: endpoint})
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-auto/nodes/"+nodeID+"/registration", strings.NewReader(string(body)))
 		req.Header.Set("Authorization", "Bearer test-static-key")
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, req)
 		return res
+	}
+	register := func(nodeID, publicKey string) *httptest.ResponseRecorder {
+		return registerEndpoint(nodeID, publicKey, "")
 	}
 	for _, node := range []struct {
 		id  string
@@ -502,6 +505,15 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 	first := register("node-a", key(1))
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"tunnel_address":"10.90.0.1"`) {
 		t.Fatalf("re-register did not preserve address: %d %s", first.Code, first.Body)
+	}
+	if endpointOwner := registerEndpoint("node-a", key(1), "[2001:4860:4860::8888]:62000"); endpointOwner.Code != http.StatusOK {
+		t.Fatalf("register endpoint owner = %d %s", endpointOwner.Code, endpointOwner.Body)
+	} else if !strings.Contains(endpointOwner.Body.String(), `"public_endpoint":"[2001:4860:4860::8888]:62000"`) {
+		t.Fatalf("registration endpoint was not canonicalized: %s", endpointOwner.Body)
+	}
+	endpointConflict := registerEndpoint("node-b", key(2), "[2001:4860:4860:0:0:0:0:8888]:62000")
+	if endpointConflict.Code != http.StatusConflict || !strings.Contains(endpointConflict.Body.String(), `"code":"public_endpoint_conflict"`) {
+		t.Fatalf("duplicate public endpoint = %d %s", endpointConflict.Code, endpointConflict.Body)
 	}
 	configPut := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-auto/nodes/node-a/config", strings.NewReader(`{"version":1,"tunnel_address":"10.90.0.99"}`))
 	configPut.Header.Set("Authorization", "Bearer test-static-key")

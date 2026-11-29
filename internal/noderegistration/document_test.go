@@ -66,6 +66,22 @@ func TestDocumentRejectsKeyAndNodeConflicts(t *testing.T) {
 	}
 }
 
+func TestDocumentRejectsDuplicatePublicEndpointButAllowsSameNodeRefresh(t *testing.T) {
+	const endpoint = `"203.0.113.5:62000"`
+	registrations := map[string]json.RawMessage{
+		"node-a": json.RawMessage(`{"public_key":"key-a","public_endpoint":` + endpoint + `,"tunnel_address":"10.90.0.2"}`),
+	}
+	if _, err := Document("node-b", json.RawMessage(`{"public_key":"key-b","public_endpoint":`+endpoint+`}`), json.RawMessage(`{"cidr":"10.90.0.0/24"}`), registrations); !errors.Is(err, ErrDuplicateEndpoint) {
+		t.Fatalf("duplicate endpoint error = %v, want %v", err, ErrDuplicateEndpoint)
+	}
+	if _, err := Document("node-a", json.RawMessage(`{"public_key":"key-a","public_endpoint":`+endpoint+`}`), json.RawMessage(`{"cidr":"10.90.0.0/24"}`), registrations); err != nil {
+		t.Fatalf("same-node endpoint refresh: %v", err)
+	}
+	if _, err := Document("node-b", json.RawMessage(`{"public_key":"key-b"}`), json.RawMessage(`{"cidr":"10.90.0.0/24"}`), registrations); err != nil {
+		t.Fatalf("registration without a public endpoint: %v", err)
+	}
+}
+
 func TestDocumentComparesDecodedPublicKeys(t *testing.T) {
 	const metadata = `{"cidr":"10.90.0.0/24"}`
 	registrations := map[string]json.RawMessage{

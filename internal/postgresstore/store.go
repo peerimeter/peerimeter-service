@@ -503,8 +503,18 @@ func (s *Store) RegisterNode(ctx context.Context, networkID, nodeID string, valu
 		row := registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: publicKey, Document: datatypes.JSON(encoded)}
 		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"public_key", "document"})}).Create(&row).Error
 	})
+	if isDuplicatePublicEndpointError(err) {
+		return nil, configstore.ErrDuplicateEndpoint
+	}
 	return output, err
 }
+
+func isDuplicatePublicEndpointError(err error) bool {
+	var postgresError *pgconn.PgError
+	return errors.As(err, &postgresError) && postgresError.Code == "23505" &&
+		postgresError.ConstraintName == "registrations_network_public_endpoint_unique"
+}
+
 func (s *Store) PutNetwork(ctx context.Context, id string, value json.RawMessage) error {
 	if !networking.ValidID(id) {
 		return configstore.ErrInvalidID
