@@ -30,6 +30,14 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "node registration is invalid")
 		return
 	}
+	if registration.PublicEndpoint != "" {
+		endpoint, err := netip.ParseAddrPort(registration.PublicEndpoint)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "node registration is invalid")
+			return
+		}
+		registration.PublicEndpoint = endpoint.String()
+	}
 	canonical, _ := json.Marshal(registration)
 	value, err := a.store.RegisterNode(r.Context(), networkID, nodeID, canonical)
 	if err != nil {
@@ -40,6 +48,11 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "node ID is registered with another public key")
 		case errors.Is(err, configstore.ErrDuplicateKey):
 			writeError(w, http.StatusConflict, "public key is already registered in this network")
+		case errors.Is(err, configstore.ErrDuplicateEndpoint):
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "public endpoint is already registered in this network",
+				"code":  "public_endpoint_conflict",
+			})
 		case errors.Is(err, configstore.ErrNoAddress):
 			writeError(w, http.StatusConflict, "network has no available node addresses")
 		default:

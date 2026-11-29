@@ -14,6 +14,7 @@ import (
 var (
 	ErrInvalidRegistration = errors.New("invalid node registration")
 	ErrDuplicateKey        = errors.New("WireGuard public key is already registered in this network")
+	ErrDuplicateEndpoint   = errors.New("public endpoint is already registered in this network")
 	ErrNodeConflict        = errors.New("node ID is already registered with a different public key")
 	ErrNoAddress           = errors.New("network has no available node addresses")
 	ErrInvalidAddressPool  = errors.New("network has no valid address pool")
@@ -37,8 +38,14 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 			continue
 		}
 		var old map[string]json.RawMessage
-		if json.Unmarshal(previous, &old) == nil && samePublicKey(old["public_key"], current["public_key"]) {
+		if json.Unmarshal(previous, &old) != nil {
+			continue
+		}
+		if samePublicKey(old["public_key"], current["public_key"]) {
 			return nil, ErrDuplicateKey
+		}
+		if hasSamePublicEndpoint(old, current) {
+			return nil, ErrDuplicateEndpoint
 		}
 	}
 
@@ -60,6 +67,17 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 	encodedLastActive, _ := json.Marshal(time.Now().UTC().Format(time.RFC3339Nano))
 	current["last_active"] = encodedLastActive
 	return json.Marshal(current)
+}
+
+func hasSamePublicEndpoint(first, second map[string]json.RawMessage) bool {
+	var firstRaw, secondRaw string
+	if json.Unmarshal(first["public_endpoint"], &firstRaw) != nil || firstRaw == "" ||
+		json.Unmarshal(second["public_endpoint"], &secondRaw) != nil || secondRaw == "" {
+		return false
+	}
+	firstEndpoint, firstErr := netip.ParseAddrPort(firstRaw)
+	secondEndpoint, secondErr := netip.ParseAddrPort(secondRaw)
+	return firstErr == nil && secondErr == nil && firstEndpoint == secondEndpoint
 }
 
 func hasMatchingPublicKey(current map[string]json.RawMessage, previous json.RawMessage) bool {

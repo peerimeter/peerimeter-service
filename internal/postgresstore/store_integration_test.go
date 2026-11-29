@@ -59,6 +59,14 @@ func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
 	if len(registrations) != count {
 		t.Fatalf("got %d registrations, want %d", len(registrations), count)
 	}
+	const endpoint = "203.0.113.5:62000"
+	if _, err := store.RegisterNode(ctx, networkID, "endpoint-owner", json.RawMessage(fmt.Sprintf(`{"public_key":"endpoint-owner-key","public_endpoint":%q}`, endpoint))); err != nil {
+		t.Fatalf("register endpoint owner: %v", err)
+	}
+	duplicateDocument := fmt.Sprintf(`{"public_key":"endpoint-bypass-key","public_endpoint":%q}`, endpoint)
+	if err := store.db.Exec("INSERT INTO registrations (network_id, node_id, public_key, document) VALUES (?, ?, ?, ?)", networkID, "endpoint-bypass", "endpoint-bypass-key", duplicateDocument).Error; err == nil {
+		t.Fatal("database accepted a duplicate public endpoint in the same network")
+	}
 	addresses := make(map[string]bool)
 	for _, raw := range registrations {
 		var row struct {
