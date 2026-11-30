@@ -79,8 +79,10 @@ stored event.
 
 ## Recovery and live health
 
-Registration accepts an optional `endpoint_candidate` object with
-`endpoint`, `source: "standalone_stun"`, and `observed_at`. An optional
+A new node must first register without `endpoint_candidate`, then submit the
+candidate in a subsequent registration. Registration accepts an optional
+`endpoint_candidate` object with `endpoint`, `source: "standalone_stun"`, and
+`observed_at`. An optional
 `wireguard_endpoint` uses the observed IP with the agent's expected
 WireGuard port. The service records the observation, revision, and receipt
 time, with at most one new revision per node every two minutes.
