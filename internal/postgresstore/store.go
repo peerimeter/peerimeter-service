@@ -511,6 +511,15 @@ func (s *Store) RegisterNode(ctx context.Context, networkID, nodeID string, valu
 		if err := json.Unmarshal(registered["public_key"], &publicKey); err != nil {
 			return err
 		}
+		var prevKey string
+		if len(previous["public_key"]) > 0 {
+			_ = json.Unmarshal(previous["public_key"], &prevKey)
+		}
+		if prevKey != "" && prevKey != publicKey {
+			if err := tx.Exec("DELETE FROM peer_health_reports WHERE network_id = ? AND node_id = ?", networkID, nodeID).Error; err != nil {
+				return err
+			}
+		}
 		output = encoded
 		row := registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: publicKey, Document: datatypes.JSON(encoded)}
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"public_key", "document"})}).Create(&row).Error; err != nil {

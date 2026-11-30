@@ -60,7 +60,7 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	offers := activeRecoveryOffers(networkID, nodeID, nodes, now)
-	events := make([]endpointaudit.Event, 0, 2*len(offers))
+	requested := make([]endpointaudit.Event, 0, len(offers))
 	for _, offer := range offers {
 		event := endpointaudit.Event{
 			Version: 1, Kind: "attempt_requested", Origin: "service", NetworkID: networkID,
@@ -72,26 +72,25 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 			event.NodeID, event.PeerID = event.PeerID, event.NodeID
 			event.Revision, event.PeerRevision = event.PeerRevision, event.Revision
 		}
-		events = append(events, event)
-		event.Kind = "attempt_delivered"
-		event.EventID = endpointaudit.StableID("attempt-delivered", offer.AttemptID, nodeID)
-		event.NodeID, event.PeerID = nodeID, offer.PeerID
-		event.Revision, event.PeerRevision = offer.OwnRevision, offer.PeerRevision
-		events = append(events, event)
+		requested = append(requested, event)
 	}
-	a.recordAudit(r.Context(), networkID, events...)
+	a.recordAudit(r.Context(), networkID, requested...)
 	responseNow := time.Now().UTC()
-	liveOffers := make([]endpointRecoveryOffer, 0, len(offers))
+	offers = activeRecoveryOffers(networkID, nodeID, nodes, responseNow)
+	delivered := make([]endpointaudit.Event, 0, len(offers))
 	livePeers := make(map[string]bool, len(offers))
 	for _, offer := range offers {
-		if offer.EndsAt.After(responseNow) {
-			liveOffers = append(liveOffers, offer)
-			if offer.PeerEndpoint != "" {
-				livePeers[offer.PeerID] = true
-			}
+		if offer.PeerEndpoint != "" {
+			livePeers[offer.PeerID] = true
 		}
+		delivered = append(delivered, endpointaudit.Event{
+			Version: 1, Kind: "attempt_delivered", Origin: "service", NetworkID: networkID,
+			NodeID: nodeID, PeerID: offer.PeerID, OccurredAt: responseNow, AttemptID: offer.AttemptID,
+			Revision: offer.OwnRevision, PeerRevision: offer.PeerRevision,
+			EventID: endpointaudit.StableID("attempt-delivered", offer.AttemptID, nodeID),
+		})
 	}
-	offers = liveOffers
+	a.recordAudit(r.Context(), networkID, delivered...)
 	var history []endpointRecoveryOffer
 	if r.URL.Query().Get("history") == "1" {
 		for _, hint := range a.previousRecoveryOffers(r.Context(), networkID, nodeID, nodes, responseNow) {
