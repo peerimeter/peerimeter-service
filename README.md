@@ -287,8 +287,11 @@ with a partial unique index; existing duplicate endpoints must be resolved
 before applying that migration. Registrations without a public endpoint are
 not subject to the uniqueness rule.
 
-The [endpoint recovery audit contract](docs/endpoint-audit.md) describes the
-planned event schema. The timeline API and event persistence are pending.
+The PostgreSQL backend supports standalone STUN candidates, direct WireGuard
+rendezvous, directional health reports, and audit timelines. Apply the
+migrations before deploying with automatic migrations disabled. The
+[endpoint recovery and audit API](docs/endpoint-audit.md) describes the
+endpoints, retention, and evidence model.
 
 ### Usage examples
 

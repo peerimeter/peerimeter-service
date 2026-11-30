@@ -1,0 +1,151 @@
+package postgresstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/peerimeter/peerimeter-service/internal/api"
+	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
+)
+
+func TestPostgresEndpointRecoveryContract(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	network := fmt.Sprintf("endpoint-%d", time.Now().UnixNano())
+	ctx := context.Background()
+	if err := store.CreateNetwork(ctx, network, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Recovery test","cidr":"10.253.1.0/24"}`, network))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", network) })
+	handler := api.New("test-only-key", "https://service.example.test", store, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
+	prefix := "/api/v1/networks/" + network
+	call := func(method, suffix string, body any, want int) []byte {
+		t.Helper()
+		input, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(method, prefix+suffix, bytes.NewReader(input))
+		request.Header.Set("Authorization", "Bearer test-only-key")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, suffix, response.Code, want, response.Body.String())
+		}
+		return response.Body.Bytes()
+	}
+	now := time.Now().UTC()
+	key := func(value byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32)) }
+	registration := func(key byte, endpoint string) map[string]any {
+		return map[string]any{
+			"version": 1, "public_key": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{key}, 32)),
+			"primary_interface": "eth0", "local_addresses": []string{"192.168.0.4/24"},
+			"public_endpoint": endpoint, "listen_port": 51820,
+		}
+	}
+	a := registration(1, "198.51.100.1:51820")
+	b := registration(2, "198.51.100.2:51820")
+	call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
+	call(http.MethodPut, "/nodes/b/registration", b, http.StatusOK)
+	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "standalone_stun", "observed_at": now}
+	var node struct {
+		Public    string                    `json:"public_endpoint"`
+		Candidate struct{ Revision string } `json:"endpoint_candidate"`
+	}
+	response := call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
+	if err := json.Unmarshal(response, &node); err != nil || node.Public != a["public_endpoint"] || node.Candidate.Revision == "" {
+		t.Fatalf("candidate replaced the advertised fallback or lacks revision: %s", response)
+	}
+	firstRevision := node.Candidate.Revision
+	a["public_endpoint"] = "198.51.100.20:51820"
+	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.21:42001", "wireguard_endpoint": "198.51.100.21:51820", "source": "standalone_stun", "observed_at": now.Add(time.Second)}
+	response = call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
+	if err := json.Unmarshal(response, &node); err != nil || node.Public != "198.51.100.1:51820" || node.Candidate.Revision != firstRevision {
+		t.Fatalf("candidate cooldown or fallback was bypassed: %s", response)
+	}
+	var attempt string
+	for _, id := range []string{"a", "b"} {
+		response := call(http.MethodGet, "/nodes/"+id+"/endpoint-recovery", nil, http.StatusOK)
+		var plan struct {
+			Offers []struct {
+				Attempt string `json:"attempt_id"`
+			}
+		}
+		if err := json.Unmarshal(response, &plan); err != nil || len(plan.Offers) != 1 || plan.Offers[0].Attempt == "" {
+			t.Fatalf("recovery plan: %s", response)
+		}
+		if attempt != "" && attempt != plan.Offers[0].Attempt {
+			t.Fatalf("rendezvous IDs differ: %q and %q", attempt, plan.Offers[0].Attempt)
+		}
+		attempt = plan.Offers[0].Attempt
+	}
+	sampled := time.Now().UTC()
+	healthBody := map[string]any{"version": 1, "public_key": key(1), "observed_at": sampled, "paths": []map[string]any{{
+		"peer_id": "b", "peer_public_key": key(2), "state": "healthy", "evidence": "recent_handshake", "last_verified_handshake": sampled,
+	}}}
+	call(http.MethodPut, "/nodes/a/peer-health", healthBody, http.StatusNoContent)
+	report := call(http.MethodGet, "/peer-health", nil, http.StatusOK)
+	if !bytes.Contains(report, []byte(`"state":"healthy"`)) || !bytes.Contains(report, []byte(`"node_id":"a"`)) {
+		t.Fatalf("health not visible: %s", report)
+	}
+	event := map[string]any{"event_id": endpointaudit.StableID("integration-report"), "occurred_at": now, "peer_node_id": "b",
+		"kind": "peer_verification_reported", "attempt_id": attempt, "result": "unverified"}
+	for range 2 {
+		call(http.MethodPut, "/nodes/a/audit-events", map[string]any{"version": 1, "events": []any{event}}, http.StatusNoContent)
+	}
+	query := url.Values{"node_id": {"b"}, "peer_id": {"a"}, "from": {now.Add(-time.Minute).Format(time.RFC3339Nano)},
+		"to": {time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)}}
+	encoded := call(http.MethodGet, "/audit-events?"+query.Encode(), nil, http.StatusOK)
+	var page endpointaudit.Page
+	if err := json.Unmarshal(encoded, &page); err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]int{}
+	for _, event := range page.Events {
+		kinds[event.Kind]++
+	}
+	if kinds["attempt_requested"] != 1 || kinds["attempt_delivered"] != 2 || kinds["peer_verification_reported"] != 1 {
+		t.Fatalf("unexpected pair timeline: %v", kinds)
+	}
+	event["event_id"], event["result"], event["handshake_at"] = endpointaudit.StableID("integration-verified"), "verified", sampled
+	event["occurred_at"], event["endpoint"] = time.Now().UTC(), "198.51.100.8:62350"
+	event["node_public_key"], event["peer_public_key"] = key(1), key(2)
+	call(http.MethodPut, "/nodes/a/audit-events", map[string]any{"version": 1, "events": []any{event}}, http.StatusNoContent)
+	if err := store.db.Exec(`UPDATE registrations SET document = jsonb_set(document, '{endpoint_candidate,received_at}', to_jsonb(CAST(? AS text)))
+		WHERE network_id = ? AND node_id = 'a'`, now.Add(-time.Minute).Format(time.RFC3339Nano), network).Error; err != nil {
+		t.Fatal(err)
+	}
+	history := call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
+	if !bytes.Contains(history, []byte(`"peer_endpoint":"198.51.100.8:62350"`)) {
+		t.Fatalf("verified path unavailable for startup revalidation: %s", history)
+	}
+	call(http.MethodDelete, "/nodes/b", nil, http.StatusNoContent)
+	call(http.MethodPut, "/nodes/b/registration", registration(3, "198.51.100.4:51820"), http.StatusOK)
+	report = call(http.MethodGet, "/peer-health", nil, http.StatusOK)
+	if bytes.Contains(report, []byte(`"state":"healthy"`)) {
+		t.Fatalf("old peer key remained healthy after re-enrollment: %s", report)
+	}
+	history = call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
+	if bytes.Contains(history, []byte(`"revalidation_offers"`)) {
+		t.Fatalf("old peer key remained eligible for revalidation: %s", history)
+	}
+}

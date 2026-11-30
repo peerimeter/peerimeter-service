@@ -32,6 +32,19 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 	if err := json.Unmarshal(current["public_key"], &publicKey); err != nil || strings.TrimSpace(publicKey) == "" {
 		return nil, ErrInvalidRegistration
 	}
+	var previousDocument map[string]json.RawMessage
+	if previous, exists := registrations[nodeID]; exists {
+		_ = json.Unmarshal(previous, &previousDocument)
+	}
+	if len(current[candidateField]) != 0 {
+		if previousDocument == nil {
+			return nil, ErrInvalidRegistration
+		}
+		delete(current, "public_endpoint")
+		if previousEndpoint := previousDocument["public_endpoint"]; len(previousEndpoint) != 0 {
+			current["public_endpoint"] = previousEndpoint
+		}
+	}
 
 	for registeredNodeID, previous := range registrations {
 		if registeredNodeID == nodeID {
@@ -64,7 +77,11 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 	}
 	encodedNodeID, _ := json.Marshal(nodeID)
 	current["node_id"] = encodedNodeID
-	encodedLastActive, _ := json.Marshal(time.Now().UTC().Format(time.RFC3339Nano))
+	now := time.Now().UTC()
+	if err := applyCandidate(current, previousDocument, now); err != nil {
+		return nil, err
+	}
+	encodedLastActive, _ := json.Marshal(now.Format(time.RFC3339Nano))
 	current["last_active"] = encodedLastActive
 	return json.Marshal(current)
 }

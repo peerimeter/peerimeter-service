@@ -15,11 +15,13 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
+	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/networking"
 	"github.com/peerimeter/peerimeter-service/internal/noderegistration"
 	"github.com/pressly/goose/v3"
@@ -495,13 +497,27 @@ func (s *Store) RegisterNode(ctx context.Context, networkID, nodeID string, valu
 		if err := json.Unmarshal(encoded, &registered); err != nil {
 			return err
 		}
+		var previous map[string]json.RawMessage
+		_ = json.Unmarshal(registrations[nodeID], &previous)
+		registered["registered_at"] = previous["registered_at"]
+		if len(registered["registered_at"]) == 0 {
+			registered["registered_at"], _ = json.Marshal(time.Now().UTC())
+		}
+		encoded, err = json.Marshal(registered)
+		if err != nil {
+			return err
+		}
 		var publicKey string
 		if err := json.Unmarshal(registered["public_key"], &publicKey); err != nil {
 			return err
 		}
 		output = encoded
 		row := registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: publicKey, Document: datatypes.JSON(encoded)}
-		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"public_key", "document"})}).Create(&row).Error
+		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"public_key", "document"})}).Create(&row).Error; err != nil {
+			return err
+		}
+		events := noderegistration.RegistrationEvents(networkID, nodeID, endpointaudit.SyncID(ctx), registrations[nodeID], encoded, time.Now().UTC())
+		return appendAudit(tx, networkID, events)
 	})
 	if isDuplicatePublicEndpointError(err) {
 		return nil, configstore.ErrDuplicateEndpoint

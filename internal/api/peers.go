@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
+	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/networking"
 )
 
@@ -34,6 +36,17 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 	for id, value := range nodes {
 		if excludedNodeID == "" || id != excludedNodeID {
 			peers[id] = value
+		}
+	}
+	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
+		encoded, err := json.Marshal(peers)
+		if err == nil {
+			revision := endpointaudit.StableID(string(encoded))
+			a.recordAudit(r.Context(), networkID, endpointaudit.Event{
+				Version: 1, EventID: endpointaudit.StableID("peers", excludedNodeID, syncID, revision),
+				Kind: "peer_list_delivered", Origin: "service", NetworkID: networkID, NodeID: excludedNodeID,
+				OccurredAt: time.Now().UTC(), SyncID: syncID, PeerList: revision,
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, struct {

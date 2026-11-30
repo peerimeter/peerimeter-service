@@ -16,6 +16,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/api"
 	"github.com/peerimeter/peerimeter-service/internal/config"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
+	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/postgresstore"
 )
 
@@ -52,6 +53,8 @@ func runServer() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopAudit := startAuditRetention(ctx, store, logger)
+	defer stopAudit()
 	shutdownResult := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
@@ -72,6 +75,39 @@ func runServer() error {
 		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
 	return nil
+}
+
+func startAuditRetention(ctx context.Context, store api.ConfigStore, logger *slog.Logger) func() {
+	pruner, ok := store.(interface {
+		PruneEndpointAudit(context.Context, time.Time) error
+	})
+	if !ok {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Hour)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			pruneCtx, finish := context.WithTimeout(ctx, 30*time.Second)
+			err := pruner.PruneEndpointAudit(pruneCtx, time.Now().UTC().Add(-endpointaudit.Retention))
+			finish()
+			if err != nil && ctx.Err() == nil {
+				logger.Warn("prune endpoint audit", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func openStore(cfg config.Config, logger *slog.Logger) (api.ConfigStore, func(), error) {
