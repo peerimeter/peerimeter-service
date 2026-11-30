@@ -1,0 +1,150 @@
+package postgresstore
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type auditRow struct {
+	NetworkID  string
+	NodeID     string
+	PeerLow    string
+	PeerHigh   string
+	Origin     string
+	Producer   string
+	EventID    string
+	ReceivedAt time.Time
+	Document   datatypes.JSON
+}
+
+func (s *Store) PruneEndpointAudit(ctx context.Context, before time.Time) error {
+	return s.db.WithContext(ctx).Exec("DELETE FROM endpoint_audit WHERE received_at < ?", before).Error
+}
+
+func (s *Store) PreviouslyVerified(ctx context.Context, network, node string, since time.Time) ([]endpointaudit.Event, error) {
+	rows, err := s.db.WithContext(ctx).Raw(`
+		SELECT DISTINCT ON (document->>'peer_node_id') document
+		FROM endpoint_audit
+		WHERE network_id = ? AND node_id = ? AND received_at >= ?
+		  AND origin = 'agent' AND document->>'kind' = 'peer_verification_reported'
+		  AND document->>'result' = 'verified'
+		ORDER BY document->>'peer_node_id', id DESC
+	`, network, node, since).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []endpointaudit.Event
+	for rows.Next() {
+		var raw []byte
+		var event endpointaudit.Event
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
+func (s *Store) AppendAudit(ctx context.Context, networkID string, events []endpointaudit.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return appendAudit(tx, networkID, events)
+	})
+}
+
+func appendAudit(tx *gorm.DB, networkID string, events []endpointaudit.Event) error {
+	// Serializing each network's append preserves visibility order for cursors.
+	if err := tx.Exec("SELECT id FROM networks WHERE id = ? FOR KEY SHARE", networkID).Error; err != nil {
+		return err
+	}
+	if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 96317))", networkID).Error; err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	agentEvents := 0
+	for _, event := range events {
+		if event.Origin == "agent" {
+			agentEvents++
+		}
+	}
+	if agentEvents > 0 {
+		var recent int
+		if err := tx.Raw("SELECT count(*) FROM endpoint_audit WHERE network_id = ? AND origin = 'agent' AND received_at >= ?", networkID, now.Add(-time.Minute)).Scan(&recent).Error; err != nil {
+			return err
+		}
+		if recent+agentEvents > endpointaudit.MaxAgentEventsPerMinute {
+			return endpointaudit.ErrRateLimited
+		}
+	}
+	if err := tx.Exec("DELETE FROM endpoint_audit WHERE network_id = ? AND received_at < ?", networkID, now.Add(-endpointaudit.Retention)).Error; err != nil {
+		return err
+	}
+	rows := make([]auditRow, 0, len(events))
+	for _, event := range events {
+		event.ReceivedAt = now
+		document, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		low, high := endpointaudit.Pair(event.NodeID, event.PeerID)
+		rows = append(rows, auditRow{
+			NetworkID: networkID, NodeID: event.NodeID, PeerLow: low, PeerHigh: high, Origin: event.Origin,
+			Producer: event.Producer(), EventID: event.EventID, ReceivedAt: now, Document: datatypes.JSON(document),
+		})
+	}
+	return tx.Table("endpoint_audit").Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error
+}
+
+func (s *Store) QueryAudit(ctx context.Context, query endpointaudit.Query) (endpointaudit.Page, error) {
+	db := s.db.WithContext(ctx)
+	if query.Until == 0 {
+		if err := db.Raw("SELECT COALESCE(MAX(id), 0) FROM endpoint_audit WHERE network_id = ?", query.NetworkID).Scan(&query.Until).Error; err != nil {
+			return endpointaudit.Page{}, err
+		}
+	}
+	selectRows := db.Table("endpoint_audit").Select("id, document").
+		Where("network_id = ? AND received_at >= ? AND received_at < ? AND id > ? AND id <= ?", query.NetworkID, query.From, query.To, query.After, query.Until)
+	if query.PeerID == "" {
+		selectRows = selectRows.Where("node_id = ?", query.NodeID)
+	} else {
+		low, high := endpointaudit.Pair(query.NodeID, query.PeerID)
+		selectRows = selectRows.Where("peer_low = ? AND peer_high = ?", low, high)
+	}
+	rows, err := selectRows.Order("id").Limit(query.Limit + 1).Rows()
+	if err != nil {
+		return endpointaudit.Page{}, err
+	}
+	defer rows.Close()
+	page := endpointaudit.Page{Version: 1, Events: []endpointaudit.Event{}, NextAfter: query.After, Until: query.Until}
+	for rows.Next() {
+		if len(page.Events) == query.Limit {
+			page.More = true
+			break
+		}
+		var id int64
+		var data []byte
+		var event endpointaudit.Event
+		if err := rows.Scan(&id, &data); err != nil {
+			return endpointaudit.Page{}, err
+		}
+		if err := json.Unmarshal(data, &event); err != nil {
+			return endpointaudit.Page{}, err
+		}
+		event.ID = id
+		page.Events = append(page.Events, event)
+		page.NextAfter = id
+	}
+	return page, rows.Err()
+}
