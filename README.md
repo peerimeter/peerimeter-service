@@ -287,6 +287,9 @@ with a partial unique index; existing duplicate endpoints must be resolved
 before applying that migration. Registrations without a public endpoint are
 not subject to the uniqueness rule.
 
+The [endpoint recovery audit contract](docs/endpoint-audit.md) describes the
+planned event schema. The timeline API and event persistence are pending.
+
 ### Usage examples
 
 Set the base URL and management key in your shell. Use the public HTTPS URL
