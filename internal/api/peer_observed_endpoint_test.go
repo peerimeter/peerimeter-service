@@ -106,6 +106,14 @@ func TestActiveRecoveryOffersUsesPairwiseObservationAndFallsBack(t *testing.T) {
 	if len(offers) != 1 || offers[0].PeerEndpoint != observation {
 		t.Fatalf("offer = %#v, want pairwise observation %q", offers, observation)
 	}
+	firstAttemptID, firstStart := offers[0].AttemptID, offers[0].StartsAt
+	observed["peer"] = peerEndpointObservation{
+		Endpoint: observation, ReceivedAt: now.Add(-2 * time.Second), LastHandshake: now.Add(-time.Second),
+	}
+	offers = activeRecoveryOffers("network", "reporter", nodes, observed, now)
+	if len(offers) != 1 || offers[0].AttemptID != firstAttemptID || !offers[0].StartsAt.Equal(firstStart) {
+		t.Fatalf("refreshed observation moved recovery window: %#v", offers)
+	}
 	if offers[0].PeerRevision != "peer-revision" {
 		t.Fatalf("peer revision = %q, want registered revision", offers[0].PeerRevision)
 	}
@@ -113,6 +121,20 @@ func TestActiveRecoveryOffersUsesPairwiseObservationAndFallsBack(t *testing.T) {
 	offers = activeRecoveryOffers("network", "reporter", nodes, nil, now)
 	if len(offers) != 1 || offers[0].PeerEndpoint != registered {
 		t.Fatalf("fallback offer = %#v, want registered endpoint %q", offers, registered)
+	}
+}
+
+func TestActiveRecoveryOffersDoNotExtendObservedEndpointFreshness(t *testing.T) {
+	now := time.Now().UTC()
+	nodes := healthTestNodes(now.Add(-time.Minute), testWireGuardKey(1), testWireGuardKey(2))
+	putRecoveryCandidate(t, nodes, "peer", "203.0.113.1:51820", "peer-revision")
+	putRecoveryCandidate(t, nodes, "reporter", "203.0.113.2:51820", "reporter-revision")
+	observed := map[string]peerEndpointObservation{"peer": {
+		Endpoint: "198.51.100.20:64000", ReceivedAt: now.Add(-54 * time.Second), LastHandshake: now.Add(-time.Second),
+	}}
+	offers := activeRecoveryOffers("network", "reporter", nodes, observed, now)
+	if len(offers) != 1 || offers[0].PeerEndpoint != "" {
+		t.Fatalf("offer = %#v, want expired observation omitted", offers)
 	}
 }
 
