@@ -16,6 +16,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/networking"
 	"github.com/peerimeter/peerimeter-service/internal/noderegistration"
+	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 )
 
 const (
@@ -35,7 +36,8 @@ type endpointRecoveryOffer struct {
 }
 
 func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.store.(peerHealthStore); !ok {
+	healthStore, ok := a.store.(peerHealthStore)
+	if !ok {
 		writeError(w, http.StatusNotFound, "endpoint recovery requires PostgreSQL")
 		return
 	}
@@ -59,7 +61,14 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	offers := activeRecoveryOffers(networkID, nodeID, nodes, now)
+	healthReports, err := healthStore.ListPeerHealth(r.Context(), networkID, now.Add(-peerhealth.Lifetime))
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "read peer observations for endpoint recovery", "network_id", networkID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not read endpoint recovery")
+		return
+	}
+	observedEndpoints := peerObservedEndpoints(nodeID, nodes, healthReports, now)
+	offers := activeRecoveryOffers(networkID, nodeID, nodes, observedEndpoints, now)
 	requested := make([]endpointaudit.Event, 0, len(offers))
 	for _, offer := range offers {
 		event := endpointaudit.Event{
@@ -76,7 +85,7 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 	}
 	a.recordAudit(r.Context(), networkID, requested...)
 	responseNow := time.Now().UTC()
-	offers = activeRecoveryOffers(networkID, nodeID, nodes, responseNow)
+	offers = activeRecoveryOffers(networkID, nodeID, nodes, observedEndpoints, responseNow)
 	delivered := make([]endpointaudit.Event, 0, len(offers))
 	livePeers := make(map[string]bool, len(offers))
 	for _, offer := range offers {
@@ -138,7 +147,52 @@ func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID stri
 	return offers
 }
 
-func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMessage, now time.Time) []endpointRecoveryOffer {
+type peerEndpointObservation struct {
+	Endpoint      string
+	ReceivedAt    time.Time
+	LastHandshake time.Time
+}
+
+func peerObservedEndpoints(nodeID string, nodes map[string]json.RawMessage, reports []peerhealth.Received, now time.Time) map[string]peerEndpointObservation {
+	registrations := currentHealthRegistrations(nodes)
+	reporter, ok := registrations[nodeID]
+	if !ok {
+		return nil
+	}
+
+	observed := make(map[string]peerEndpointObservation)
+	for _, report := range reports {
+		if report.NodeID != nodeID || report.PublicKey != reporter.PublicKey ||
+			report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
+			report.ObservedAt.Before(reporter.RegisteredAt) || report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) ||
+			report.ReceivedAt.After(now.Add(10*time.Second)) {
+			continue
+		}
+		for _, path := range report.Paths {
+			peer, exists := registrations[path.PeerID]
+			if !exists || path.PeerID == nodeID || peer.PublicKey != path.PublicKey ||
+				report.ObservedAt.Before(peer.RegisteredAt) || path.State != "healthy" || path.Evidence != "recent_handshake" ||
+				path.LastVerifiedHandshake.IsZero() || path.LastVerifiedHandshake.After(report.ObservedAt) ||
+				path.LastVerifiedHandshake.Before(now.Add(-peerhealth.VerificationWindow)) ||
+				path.LastVerifiedHandshake.Before(reporter.RegisteredAt) || path.LastVerifiedHandshake.Before(peer.RegisteredAt) ||
+				!validObservedEndpoint(path.ObservedEndpoint) {
+				continue
+			}
+
+			previous, exists := observed[path.PeerID]
+			if exists && (path.LastVerifiedHandshake.Before(previous.LastHandshake) ||
+				path.LastVerifiedHandshake.Equal(previous.LastHandshake) && !report.ReceivedAt.After(previous.ReceivedAt)) {
+				continue
+			}
+			observed[path.PeerID] = peerEndpointObservation{
+				Endpoint: path.ObservedEndpoint, ReceivedAt: report.ReceivedAt, LastHandshake: path.LastVerifiedHandshake,
+			}
+		}
+	}
+	return observed
+}
+
+func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMessage, observedEndpoints map[string]peerEndpointObservation, now time.Time) []endpointRecoveryOffer {
 	offers := []endpointRecoveryOffer{}
 	self := readEndpointCandidate(nodes[nodeID])
 	for id, raw := range nodes {
@@ -150,6 +204,10 @@ func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMes
 		if peer.ReceivedAt.After(base) {
 			base = peer.ReceivedAt
 		}
+		observation, hasObservation := observedEndpoints[id]
+		if hasObservation && observation.ReceivedAt.After(base) {
+			base = observation.ReceivedAt
+		}
 		if base.IsZero() || !now.Before(base.Add(recoveryLeadTime+recoveryWindow)) {
 			continue
 		}
@@ -160,7 +218,14 @@ func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMes
 		hash := sha256.Sum256([]byte(strings.Join([]string{networkID, left, right}, "\x00")))
 		start := base.Add(recoveryLeadTime)
 		peerEndpoint := peer.WireGuardEndpoint
-		if !now.Before(peer.ReceivedAt.Add(recoveryLeadTime + recoveryWindow)) {
+		peerEndpointReceivedAt := peer.ReceivedAt
+		if hasObservation {
+			peerEndpoint = observation.Endpoint
+			if observation.ReceivedAt.After(peerEndpointReceivedAt) {
+				peerEndpointReceivedAt = observation.ReceivedAt
+			}
+		}
+		if !now.Before(peerEndpointReceivedAt.Add(recoveryLeadTime + recoveryWindow)) {
 			peerEndpoint = ""
 		}
 		offers = append(offers, endpointRecoveryOffer{
