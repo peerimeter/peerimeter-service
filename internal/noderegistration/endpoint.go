@@ -8,7 +8,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 )
 
-// EndpointCandidate is a mapping observed on a standalone STUN socket.
+// EndpointCandidate records an observed public mapping and its WireGuard endpoint.
 type EndpointCandidate struct {
 	Endpoint          string    `json:"endpoint"`
 	WireGuardEndpoint string    `json:"wireguard_endpoint,omitempty"`
@@ -20,6 +20,9 @@ type AdvertisedCandidate struct {
 	EndpointCandidate
 	Revision   string    `json:"revision"`
 	ReceivedAt time.Time `json:"received_at"`
+	// LatestObservedAt tracks suppressed observations so delayed retries cannot
+	// publish an endpoint older than one already received by the service.
+	LatestObservedAt time.Time `json:"latest_observed_at,omitempty"`
 }
 
 const candidateField = "endpoint_candidate"
@@ -43,10 +46,21 @@ func applyCandidate(current, previous map[string]json.RawMessage, now time.Time)
 	delete(current, candidateField)
 	// Reports can arrive out of order after a retry. The observation timestamp
 	// is scoped to the node; scheduling uses the server's receipt time.
-	if observation.Endpoint != "" && (advertised.Revision == "" ||
-		(observation.ObservedAt.After(advertised.ObservedAt) && !now.Before(advertised.ReceivedAt.Add(candidatePublicationInterval)))) {
-		observation.ObservedAt = observation.ObservedAt.UTC()
-		advertised = AdvertisedCandidate{EndpointCandidate: observation, Revision: rand.Text(), ReceivedAt: now}
+	if observation.Endpoint != "" {
+		latestObservedAt := advertised.LatestObservedAt
+		if latestObservedAt.IsZero() {
+			latestObservedAt = advertised.ObservedAt
+		}
+		if advertised.Revision == "" || observation.ObservedAt.After(latestObservedAt) {
+			observation.ObservedAt = observation.ObservedAt.UTC()
+			if advertised.Revision == "" || endpointCandidateChanged(observation, advertised.EndpointCandidate) ||
+				!now.Before(advertised.ReceivedAt.Add(candidatePublicationInterval)) {
+				advertised.EndpointCandidate = observation
+				advertised.Revision = rand.Text()
+				advertised.ReceivedAt = now
+			}
+			advertised.LatestObservedAt = observation.ObservedAt
+		}
 	}
 	if advertised.Revision != "" {
 		raw, err := json.Marshal(advertised)
@@ -56,6 +70,18 @@ func applyCandidate(current, previous map[string]json.RawMessage, now time.Time)
 		current[candidateField] = raw
 	}
 	return nil
+}
+
+func endpointCandidateChanged(current, previous EndpointCandidate) bool {
+	return current.Endpoint != previous.Endpoint ||
+		endpointCandidateWireGuardEndpoint(current) != endpointCandidateWireGuardEndpoint(previous)
+}
+
+func endpointCandidateWireGuardEndpoint(candidate EndpointCandidate) string {
+	if candidate.WireGuardEndpoint != "" {
+		return candidate.WireGuardEndpoint
+	}
+	return candidate.Endpoint
 }
 
 type RegistrationEventInput struct {
