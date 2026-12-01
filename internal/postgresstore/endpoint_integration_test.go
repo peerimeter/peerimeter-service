@@ -68,8 +68,12 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	call(http.MethodPut, "/nodes/b/registration", b, http.StatusOK)
 	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "standalone_stun", "observed_at": now}
 	var node struct {
-		Public    string                    `json:"public_endpoint"`
-		Candidate struct{ Revision string } `json:"endpoint_candidate"`
+		Public    string `json:"public_endpoint"`
+		Candidate struct {
+			Endpoint          string `json:"endpoint"`
+			WireGuardEndpoint string `json:"wireguard_endpoint"`
+			Revision          string `json:"revision"`
+		} `json:"endpoint_candidate"`
 	}
 	response := call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
 	if err := json.Unmarshal(response, &node); err != nil || node.Public != a["public_endpoint"] || node.Candidate.Revision == "" {
@@ -77,10 +81,12 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	}
 	firstRevision := node.Candidate.Revision
 	a["public_endpoint"] = "198.51.100.20:51820"
-	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.21:42001", "wireguard_endpoint": "198.51.100.21:51820", "source": "standalone_stun", "observed_at": now.Add(time.Second)}
+	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "standalone_stun", "observed_at": now.Add(time.Second)}
 	response = call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
-	if err := json.Unmarshal(response, &node); err != nil || node.Public != "198.51.100.1:51820" || node.Candidate.Revision != firstRevision {
-		t.Fatalf("candidate cooldown or fallback was bypassed: %s", response)
+	if err := json.Unmarshal(response, &node); err != nil || node.Public != "198.51.100.1:51820" ||
+		node.Candidate.Revision != firstRevision || node.Candidate.Endpoint != "198.51.100.3:42000" ||
+		node.Candidate.WireGuardEndpoint != "198.51.100.3:51820" {
+		t.Fatalf("unchanged candidate cooldown or fallback was bypassed: %s", response)
 	}
 	var attempt string
 	for _, id := range []string{"a", "b"} {
