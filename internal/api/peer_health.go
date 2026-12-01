@@ -50,7 +50,8 @@ func (a *API) putPeerHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	if !validPeerHealth(report, nodeID, now) {
+	if reason := peerHealthValidationError(report, nodeID, now); reason != "" {
+		a.logger.WarnContext(r.Context(), "peer health report rejected", "network_id", networkID, "node_id", nodeID, "reason", reason)
 		writeError(w, http.StatusBadRequest, "peer health report is invalid")
 		return
 	}
@@ -139,21 +140,48 @@ func (a *API) listPeerHealth(w http.ResponseWriter, r *http.Request) {
 	}{1, now, result})
 }
 
-func validPeerHealth(report peerhealth.Report, nodeID string, now time.Time) bool {
-	if report.Version != 1 || !validWireGuardKey(report.PublicKey) || report.Paths == nil || len(report.Paths) > 1023 ||
-		report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) {
-		return false
+func peerHealthValidationError(report peerhealth.Report, nodeID string, now time.Time) string {
+	if report.Version != 1 {
+		return "unsupported_version"
+	}
+	if !validWireGuardKey(report.PublicKey) {
+		return "invalid_reporting_public_key"
+	}
+	if report.Paths == nil {
+		return "missing_paths"
+	}
+	if len(report.Paths) > 1023 {
+		return "too_many_paths"
+	}
+	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) {
+		return "observation_too_old"
+	}
+	if report.ObservedAt.After(now.Add(10 * time.Second)) {
+		return "observation_too_far_in_future"
 	}
 	seen := make(map[string]bool, len(report.Paths))
 	for _, path := range report.Paths {
-		if path.PeerID == nodeID || !networking.ValidID(path.PeerID) || seen[path.PeerID] ||
-			!validWireGuardKey(path.PublicKey) ||
-			path.LastVerifiedHandshake.After(report.ObservedAt) || !validPathHealth(path, report.ObservedAt) {
-			return false
+		if path.PeerID == nodeID {
+			return "self_reported_as_peer"
+		}
+		if !networking.ValidID(path.PeerID) {
+			return "invalid_peer_id"
+		}
+		if seen[path.PeerID] {
+			return "duplicate_peer_id"
+		}
+		if !validWireGuardKey(path.PublicKey) {
+			return "invalid_peer_public_key"
+		}
+		if path.LastVerifiedHandshake.After(report.ObservedAt) {
+			return "handshake_after_observation"
+		}
+		if !validPathHealth(path, report.ObservedAt) {
+			return "invalid_path_state_or_evidence"
 		}
 		seen[path.PeerID] = true
 	}
-	return true
+	return ""
 }
 
 func validPathHealth(path peerhealth.Path, observedAt time.Time) bool {
