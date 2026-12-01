@@ -525,7 +525,10 @@ func (s *Store) RegisterNode(ctx context.Context, networkID, nodeID string, valu
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"public_key", "document"})}).Create(&row).Error; err != nil {
 			return err
 		}
-		events := noderegistration.RegistrationEvents(networkID, nodeID, endpointaudit.SyncID(ctx), registrations[nodeID], encoded, time.Now().UTC())
+		events := noderegistration.RegistrationEvents(noderegistration.RegistrationEventInput{
+			NetworkID: networkID, NodeID: nodeID, SyncID: endpointaudit.SyncID(ctx),
+			Previous: registrations[nodeID], Current: encoded, Now: time.Now().UTC(),
+		})
 		return appendAudit(tx, networkID, events)
 	})
 	if isDuplicatePublicEndpointError(err) {
