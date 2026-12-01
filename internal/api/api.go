@@ -79,6 +79,7 @@ func NewWithAuth(key, publicURL string, store ConfigStore, logger *slog.Logger, 
 	}
 	r := chi.NewRouter()
 	r.Use(a.cors)
+	r.Use(a.logClientErrors)
 	r.Get("/healthz", a.liveness)
 	r.Get("/health", a.readiness)
 	r.Get("/api/v1/auth/config", a.getAuthConfig)

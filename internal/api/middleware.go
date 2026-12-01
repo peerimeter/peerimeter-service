@@ -6,8 +6,29 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	corsorigin "github.com/peerimeter/peerimeter-service/internal/origin"
 )
+
+func (a *API) logClientErrors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wrapped := chimiddleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(wrapped, r)
+		status := wrapped.Status()
+		if status < http.StatusBadRequest {
+			return
+		}
+		route := chi.RouteContext(r.Context()).RoutePattern()
+		if route == "" {
+			route = "unmatched"
+		}
+		if status < http.StatusInternalServerError {
+			a.logger.WarnContext(r.Context(), "API request rejected", "method", r.Method, "route", route, "status", status)
+			return
+		}
+		a.logger.ErrorContext(r.Context(), "API request failed", "method", r.Method, "route", route, "status", status)
+	})
+}
 
 func (a *API) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
