@@ -85,6 +85,7 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 	}
 	a.recordAudit(r.Context(), networkID, requested...)
 	responseNow := time.Now().UTC()
+	observedEndpoints = peerObservedEndpoints(nodeID, nodes, healthReports, responseNow)
 	offers = activeRecoveryOffers(networkID, nodeID, nodes, observedEndpoints, responseNow)
 	delivered := make([]endpointaudit.Event, 0, len(offers))
 	livePeers := make(map[string]bool, len(offers))
@@ -204,10 +205,6 @@ func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMes
 		if peer.ReceivedAt.After(base) {
 			base = peer.ReceivedAt
 		}
-		observation, hasObservation := observedEndpoints[id]
-		if hasObservation && observation.ReceivedAt.After(base) {
-			base = observation.ReceivedAt
-		}
 		if base.IsZero() || !now.Before(base.Add(recoveryLeadTime+recoveryWindow)) {
 			continue
 		}
@@ -218,14 +215,14 @@ func activeRecoveryOffers(networkID, nodeID string, nodes map[string]json.RawMes
 		hash := sha256.Sum256([]byte(strings.Join([]string{networkID, left, right}, "\x00")))
 		start := base.Add(recoveryLeadTime)
 		peerEndpoint := peer.WireGuardEndpoint
-		peerEndpointReceivedAt := peer.ReceivedAt
+		observation, hasObservation := observedEndpoints[id]
 		if hasObservation {
 			peerEndpoint = observation.Endpoint
-			if observation.ReceivedAt.After(peerEndpointReceivedAt) {
-				peerEndpointReceivedAt = observation.ReceivedAt
+			endpointFreshUntil := observation.ReceivedAt.Add(recoveryLeadTime + recoveryWindow)
+			if !now.Before(endpointFreshUntil) || start.Add(recoveryWindow).After(endpointFreshUntil) {
+				peerEndpoint = ""
 			}
-		}
-		if !now.Before(peerEndpointReceivedAt.Add(recoveryLeadTime + recoveryWindow)) {
+		} else if !now.Before(peer.ReceivedAt.Add(recoveryLeadTime + recoveryWindow)) {
 			peerEndpoint = ""
 		}
 		offers = append(offers, endpointRecoveryOffer{
