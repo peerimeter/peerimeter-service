@@ -124,6 +124,18 @@ func TestActiveRecoveryOffersUsesPairwiseObservationAndFallsBack(t *testing.T) {
 	}
 }
 
+func TestActiveRecoveryOffersUsesEffectiveWireGuardCandidateEndpoint(t *testing.T) {
+	now := time.Now().UTC()
+	nodes := healthTestNodes(now.Add(-time.Minute), testWireGuardKey(1), testWireGuardKey(2))
+	putRecoveryCandidateEndpoints(t, nodes, "peer", "8.8.8.8:62000", "8.8.8.8:51820", "peer-revision")
+	putRecoveryCandidate(t, nodes, "reporter", "1.1.1.1:51820", "reporter-revision")
+
+	offers := activeRecoveryOffers("network", "reporter", nodes, nil, now)
+	if len(offers) != 1 || offers[0].PeerEndpoint != "8.8.8.8:51820" {
+		t.Fatalf("offer = %#v, want effective WireGuard endpoint %q", offers, "8.8.8.8:51820")
+	}
+}
+
 func TestActiveRecoveryOffersDoNotExtendObservedEndpointFreshness(t *testing.T) {
 	now := time.Now().UTC()
 	nodes := healthTestNodes(now.Add(-time.Minute), testWireGuardKey(1), testWireGuardKey(2))
@@ -154,11 +166,15 @@ func healthTestNodes(registeredAt time.Time, reporterKey, peerKey string) map[st
 }
 
 func putRecoveryCandidate(t *testing.T, nodes map[string]json.RawMessage, id, endpoint, revision string) {
+	putRecoveryCandidateEndpoints(t, nodes, id, endpoint, endpoint, revision)
+}
+
+func putRecoveryCandidateEndpoints(t *testing.T, nodes map[string]json.RawMessage, id, endpoint, wireGuardEndpoint, revision string) {
 	t.Helper()
 	raw, _ := json.Marshal(struct {
 		Candidate noderegistration.AdvertisedCandidate `json:"endpoint_candidate"`
 	}{Candidate: noderegistration.AdvertisedCandidate{
-		EndpointCandidate: noderegistration.EndpointCandidate{Endpoint: endpoint, WireGuardEndpoint: endpoint}, Revision: revision, ReceivedAt: time.Now().UTC().Add(-10 * time.Second),
+		EndpointCandidate: noderegistration.EndpointCandidate{Endpoint: endpoint, WireGuardEndpoint: wireGuardEndpoint}, Revision: revision, ReceivedAt: time.Now().UTC().Add(-10 * time.Second),
 	}})
 	nodes[id] = raw
 }

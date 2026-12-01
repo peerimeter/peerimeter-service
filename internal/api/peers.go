@@ -10,6 +10,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/networking"
+	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 )
 
 func (a *API) listPeers(w http.ResponseWriter, r *http.Request) {
@@ -33,9 +34,27 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		return
 	}
 	peers := make(map[string]json.RawMessage, len(nodes))
+	if excludedNodeID != "" {
+		if healthStore, ok := a.store.(peerHealthStore); ok {
+			now := time.Now().UTC()
+			reports, err := healthStore.ListPeerHealth(r.Context(), networkID, now.Add(-peerhealth.Lifetime))
+			if err != nil {
+				a.logger.WarnContext(r.Context(), "read verified endpoint observations for peer list", "network_id", networkID, "error", err)
+			} else {
+				observed := peerObservedEndpoints(excludedNodeID, nodes, reports, now)
+				for id, observation := range observed {
+					if raw, exists := nodes[id]; exists {
+						peers[id] = withObservedPublicEndpoint(raw, observation.Endpoint)
+					}
+				}
+			}
+		}
+	}
 	for id, value := range nodes {
 		if excludedNodeID == "" || id != excludedNodeID {
-			peers[id] = value
+			if _, hasObservedEndpoint := peers[id]; !hasObservedEndpoint {
+				peers[id] = value
+			}
 		}
 	}
 	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
@@ -53,6 +72,23 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		Version int                        `json:"version"`
 		Peers   map[string]json.RawMessage `json:"peers"`
 	}{Version: 1, Peers: peers})
+}
+
+func withObservedPublicEndpoint(raw json.RawMessage, endpoint string) json.RawMessage {
+	var registration map[string]json.RawMessage
+	if json.Unmarshal(raw, &registration) != nil || registration == nil {
+		return raw
+	}
+	encoded, err := json.Marshal(endpoint)
+	if err != nil {
+		return raw
+	}
+	registration["public_endpoint"] = encoded
+	updated, err := json.Marshal(registration)
+	if err != nil {
+		return raw
+	}
+	return updated
 }
 
 func (a *API) listAllPeers(w http.ResponseWriter, r *http.Request) {
