@@ -58,14 +58,24 @@ func applyCandidate(current, previous map[string]json.RawMessage, now time.Time)
 	return nil
 }
 
-func RegistrationEvents(networkID, nodeID, syncID string, previous, current json.RawMessage, now time.Time) []endpointaudit.Event {
+type RegistrationEventInput struct {
+	NetworkID string
+	NodeID    string
+	SyncID    string
+	Previous  json.RawMessage
+	Current   json.RawMessage
+	Now       time.Time
+}
+
+func RegistrationEvents(input RegistrationEventInput) []endpointaudit.Event {
 	type endpoints struct {
 		Public    string              `json:"public_endpoint"`
 		Candidate AdvertisedCandidate `json:"endpoint_candidate"`
 	}
 	var before, after endpoints
-	_ = json.Unmarshal(previous, &before)
-	_ = json.Unmarshal(current, &after)
+	_ = json.Unmarshal(input.Previous, &before)
+	_ = json.Unmarshal(input.Current, &after)
+	networkID, nodeID, syncID, now := input.NetworkID, input.NodeID, input.SyncID, input.Now
 	events := []endpointaudit.Event{{
 		Version: 1, EventID: endpointaudit.StableID("registration", nodeID, syncID, now.Format(time.RFC3339Nano)),
 		NetworkID: networkID, NodeID: nodeID, Origin: "service", Kind: "registration_accepted", OccurredAt: now, SyncID: syncID, Result: "accepted",

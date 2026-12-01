@@ -35,7 +35,7 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", network) })
-	handler := api.New("test-only-key", "https://service.example.test", store, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
+	handler := api.New(api.Options{Key: "test-only-key", PublicURL: "https://service.example.test", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RequireHTTPS: true})
 	prefix := "/api/v1/networks/" + network
 	call := func(method, suffix string, body any, want int) []byte {
 		t.Helper()

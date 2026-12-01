@@ -27,7 +27,7 @@ func newTestAPIWithHTTPS(t *testing.T, publicURL string, requireHTTPS bool, cors
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	return New("test-static-key", publicURL, store, slog.New(slog.NewJSONHandler(io.Discard, nil)), requireHTTPS, corsAllowedOrigins...)
+	return New(Options{Key: "test-static-key", PublicURL: publicURL, Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: requireHTTPS, CORSAllowedOrigins: corsAllowedOrigins})
 }
 
 func TestCORSAllowsConfiguredOriginAndAuthorizationPreflight(t *testing.T) {
@@ -138,7 +138,7 @@ func TestAuthConfigAndPasswordLoginToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	handler := NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{PasswordLogin: false})
+	handler := NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{PasswordLogin: false}})
 	config := httptest.NewRecorder()
 	handler.ServeHTTP(config, httptest.NewRequest(http.MethodGet, "/api/v1/auth/config", nil))
 	if config.Code != http.StatusOK || config.Body.String() != "{\"github_sso_enabled\":false,\"password_login_enabled\":false}\n" {
@@ -160,7 +160,7 @@ func TestAPIKeyLoginCreatesStatelessSuperadminSession(t *testing.T) {
 	}
 	defer store.Close()
 	newInstance := func() http.Handler {
-		return NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{PasswordLogin: true}, "https://dashboard.example")
+		return NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{PasswordLogin: true}, CORSAllowedOrigins: []string{"https://dashboard.example"}})
 	}
 	login := httptest.NewRecorder()
 	newInstance().ServeHTTP(login, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`)))
@@ -208,7 +208,7 @@ func TestGitHubSessionAuthorizesAPIWithoutAPIKey(t *testing.T) {
 	defer store.Close()
 	githubConfig := GitHubConfig{ClientID: "client", SessionSecret: "session-secret"}
 	auth := NewGitHubAuth(githubConfig)
-	handler := NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{GitHub: githubConfig, GitHubAuth: auth}, "https://dashboard.example")
+	handler := NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{GitHub: githubConfig, GitHubAuth: auth}, CORSAllowedOrigins: []string{"https://dashboard.example"}})
 	apiRequest := httptest.NewRequest(http.MethodGet, "/api/v1/networks", nil)
 	value, err := signPayload(githubConfig.SessionSecret, "peerimeter-session-v1", sessionClaims{Username: "octocat", AuthMethod: "github", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
@@ -230,7 +230,7 @@ func TestGitHubSessionRequiresTrustedOriginForWrites(t *testing.T) {
 	defer store.Close()
 	githubConfig := GitHubConfig{ClientID: "client", SessionSecret: "session-secret", DashboardURL: "https://dashboard.example"}
 	auth := NewGitHubAuth(githubConfig)
-	handler := NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{PasswordLogin: true, GitHub: githubConfig, GitHubAuth: auth}, "https://dashboard.example")
+	handler := NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{PasswordLogin: true, GitHub: githubConfig, GitHubAuth: auth}, CORSAllowedOrigins: []string{"https://dashboard.example"}})
 	sessionValue, err := signPayload(githubConfig.SessionSecret, "peerimeter-session-v1", sessionClaims{Username: "octocat", AuthMethod: "github", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +273,7 @@ func TestOAuthStateIsBoundToStartingBrowser(t *testing.T) {
 	defer store.Close()
 	githubConfig := GitHubConfig{ClientID: "client", SessionSecret: "session-secret", DashboardURL: "https://dashboard.example"}
 	auth := NewGitHubAuth(githubConfig)
-	handler := NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{GitHub: githubConfig, GitHubAuth: auth})
+	handler := NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{GitHub: githubConfig, GitHubAuth: auth}})
 	login := httptest.NewRecorder()
 	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/github/login", nil))
 	if login.Code != http.StatusFound {
@@ -321,7 +321,7 @@ func TestStatelessOAuthAndSessionWorkAcrossServiceInstances(t *testing.T) {
 	secret := "shared-session-secret-with-at-least-32-chars"
 	config := GitHubConfig{ClientID: "client", SessionSecret: secret, DashboardURL: "https://dashboard.example"}
 	newInstance := func() http.Handler {
-		return NewWithAuth("test-static-key", "https://service.example", store, slog.New(slog.NewJSONHandler(io.Discard, nil)), true, AuthOptions{PasswordLogin: true, GitHub: config}, "https://dashboard.example")
+		return NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{PasswordLogin: true, GitHub: config}, CORSAllowedOrigins: []string{"https://dashboard.example"}})
 	}
 	first, second := newInstance(), newInstance()
 	login := httptest.NewRecorder()

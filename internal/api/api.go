@@ -53,11 +53,23 @@ type AuthOptions struct {
 	GitHubAuth    *GitHubAuth
 }
 
-func New(key, publicURL string, store ConfigStore, logger *slog.Logger, requireHTTPS bool, corsAllowedOrigins ...string) http.Handler {
-	return NewWithAuth(key, publicURL, store, logger, requireHTTPS, AuthOptions{PasswordLogin: true}, corsAllowedOrigins...)
+type Options struct {
+	Key                string
+	PublicURL          string
+	Store              ConfigStore
+	Logger             *slog.Logger
+	RequireHTTPS       bool
+	Auth               AuthOptions
+	CORSAllowedOrigins []string
 }
 
-func NewWithAuth(key, publicURL string, store ConfigStore, logger *slog.Logger, requireHTTPS bool, authOptions AuthOptions, corsAllowedOrigins ...string) http.Handler {
+func New(options Options) http.Handler {
+	options.Auth.PasswordLogin = true
+	return NewWithAuth(options)
+}
+
+func NewWithAuth(options Options) http.Handler {
+	key, publicURL, store, logger, requireHTTPS, authOptions := options.Key, options.PublicURL, options.Store, options.Logger, options.RequireHTTPS, options.Auth
 	sessionSecret := authOptions.SessionSecret
 	if sessionSecret == "" {
 		sessionSecret = authOptions.GitHub.SessionSecret
@@ -72,7 +84,7 @@ func NewWithAuth(key, publicURL string, store ConfigStore, logger *slog.Logger, 
 			a.auth = NewGitHubAuth(authOptions.GitHub)
 		}
 	}
-	for _, raw := range corsAllowedOrigins {
+	for _, raw := range options.CORSAllowedOrigins {
 		if normalized, err := corsorigin.Normalize(raw); err == nil {
 			a.allowedOrigins[normalized] = true
 		}
