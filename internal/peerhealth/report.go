@@ -11,6 +11,7 @@ type Path struct {
 	State                 string    `json:"state"`
 	Evidence              string    `json:"evidence"`
 	LastVerifiedHandshake time.Time `json:"last_verified_handshake,omitzero"`
+	ObservedEndpoint      string    `json:"observed_endpoint,omitempty"`
 }
 
 type Report struct {

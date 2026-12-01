@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -176,12 +177,26 @@ func peerHealthValidationError(report peerhealth.Report, nodeID string, now time
 		if path.LastVerifiedHandshake.After(report.ObservedAt) {
 			return "handshake_after_observation"
 		}
+		if path.ObservedEndpoint != "" && (path.State != "healthy" || !validObservedEndpoint(path.ObservedEndpoint)) {
+			return "invalid_observed_endpoint"
+		}
 		if !validPathHealth(path, report.ObservedAt) {
 			return "invalid_path_state_or_evidence"
 		}
 		seen[path.PeerID] = true
 	}
 	return ""
+}
+
+func validObservedEndpoint(raw string) bool {
+	endpoint, err := netip.ParseAddrPort(raw)
+	if err != nil || endpoint.Port() == 0 {
+		return false
+	}
+	address := endpoint.Addr()
+	carrierGradeNAT := netip.MustParsePrefix("100.64.0.0/10")
+	return address.IsGlobalUnicast() && !address.IsPrivate() && !carrierGradeNAT.Contains(address) &&
+		!address.IsLinkLocalUnicast() && address.Zone() == "" && !address.Is4In6()
 }
 
 func validPathHealth(path peerhealth.Path, observedAt time.Time) bool {
