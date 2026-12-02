@@ -69,6 +69,9 @@ func testPostgresStartupFromRestoredBackup(t *testing.T) {
 	if err != nil || (parsedURL.Scheme != "postgres" && parsedURL.Scheme != "postgresql") || parsedURL.Path == "" {
 		t.Fatal("PEERIMETER_TEST_DATABASE_URL must be a PostgreSQL URL with a database name")
 	}
+	query := parsedURL.Query()
+	query.Del("dbname")
+	parsedURL.RawQuery = query.Encode()
 	if _, err := exec.LookPath("pg_dump"); err != nil {
 		t.Fatalf("pg_dump is required for the PostgreSQL restore smoke test: %v", err)
 	}
