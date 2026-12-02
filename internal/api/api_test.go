@@ -163,7 +163,9 @@ func TestAPIKeyLoginCreatesStatelessSuperadminSession(t *testing.T) {
 		return NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{PasswordLogin: true}, CORSAllowedOrigins: []string{"https://dashboard.example"}})
 	}
 	login := httptest.NewRecorder()
-	newInstance().ServeHTTP(login, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`)))
+	loginRequest := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`))
+	loginRequest.Header.Set("Content-Type", "application/json")
+	newInstance().ServeHTTP(login, loginRequest)
 	if login.Code != http.StatusOK {
 		t.Fatalf("API key login = %d: %s", login.Code, login.Body)
 	}
@@ -183,10 +185,57 @@ func TestAPIKeyLoginCreatesStatelessSuperadminSession(t *testing.T) {
 	}
 }
 
+func TestAPIKeyLoginRequiresJSONAndRejectsUntrustedOrigins(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example", "https://dashboard.example")
+	tests := []struct {
+		name        string
+		contentType string
+		origin      string
+		wantStatus  int
+	}{
+		{name: "missing content type", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "non-JSON content type", contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "untrusted origin", contentType: "application/json", origin: "https://attacker.example", wantStatus: http.StatusForbidden},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`))
+			if test.contentType != "" {
+				request.Header.Set("Content-Type", test.contentType)
+			}
+			if test.origin != "" {
+				request.Header.Set("Origin", test.origin)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.wantStatus {
+				t.Fatalf("login status = %d, want %d: %s", response.Code, test.wantStatus, response.Body)
+			}
+			if cookies := response.Result().Cookies(); len(cookies) != 0 {
+				t.Fatalf("rejected login issued cookies: %#v", cookies)
+			}
+		})
+	}
+}
+
+func TestAPIKeyLoginAcceptsConfiguredOriginAndJSONCharset(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example", "https://dashboard.example")
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`))
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	request.Header.Set("Origin", "https://dashboard.example")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("configured dashboard login = %d: %s", response.Code, response.Body)
+	}
+}
+
 func TestAPIKeySessionAllowsSameOriginDashboardWritesWithoutSSO(t *testing.T) {
 	handler := newTestAPI(t, "https://service.example")
 	login := httptest.NewRecorder()
-	handler.ServeHTTP(login, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`)))
+	loginRequest := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`))
+	loginRequest.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(login, loginRequest)
 	if login.Code != http.StatusOK {
 		t.Fatalf("API key login = %d: %s", login.Code, login.Body)
 	}
@@ -340,7 +389,9 @@ func TestStatelessOAuthAndSessionWorkAcrossServiceInstances(t *testing.T) {
 		t.Fatalf("cross-instance callback status = %d, want 400 (valid state reached missing-code check): %s", callbackResponse.Code, callbackResponse.Body)
 	}
 	keyLogin := httptest.NewRecorder()
-	first.ServeHTTP(keyLogin, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`)))
+	keyLoginRequest := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"test-static-key"}`))
+	keyLoginRequest.Header.Set("Content-Type", "application/json")
+	first.ServeHTTP(keyLogin, keyLoginRequest)
 	if keyLogin.Code != http.StatusOK {
 		t.Fatalf("cross-instance session issue = %d: %s", keyLogin.Code, keyLogin.Body)
 	}

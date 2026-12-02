@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -133,6 +134,14 @@ func (a *API) authAPIKeyLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "password login is disabled")
 		return
 	}
+	if !isJSONRequest(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !a.validSessionRequestOrigin(r) {
+		writeError(w, http.StatusForbidden, "untrusted origin")
+		return
+	}
 	var request struct {
 		APIKey string `json:"api_key"`
 	}
@@ -147,6 +156,11 @@ func (a *API) authAPIKeyLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, claims)
+}
+
+func isJSONRequest(r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mediaType == "application/json"
 }
 
 func (a *API) getAuthSession(w http.ResponseWriter, r *http.Request) {
