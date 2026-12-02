@@ -695,6 +695,13 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 	if configRes.Code != http.StatusNoContent {
 		t.Fatalf("put node config = %d %s", configRes.Code, configRes.Body)
 	}
+	namedConfig := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-auto/nodes/node-b/config", strings.NewReader(`{"version":1,"name":"Peer B","private_key":"secret-value"}`))
+	namedConfig.Header.Set("Authorization", "Bearer test-static-key")
+	namedConfigRes := httptest.NewRecorder()
+	handler.ServeHTTP(namedConfigRes, namedConfig)
+	if namedConfigRes.Code != http.StatusNoContent {
+		t.Fatalf("put named node config = %d %s", namedConfigRes.Code, namedConfigRes.Body)
+	}
 	first = register("node-a", key(1))
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"tunnel_address":"10.90.0.1"`) {
 		t.Fatalf("node config overwrote registered address: %d %s", first.Code, first.Body)
@@ -721,14 +728,14 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 	peers.Header.Set("Authorization", "Bearer test-static-key")
 	peerRes := httptest.NewRecorder()
 	handler.ServeHTTP(peerRes, peers)
-	if peerRes.Code != http.StatusOK || !strings.Contains(peerRes.Body.String(), `"node-b"`) || strings.Contains(peerRes.Body.String(), `"node-a"`) {
+	if peerRes.Code != http.StatusOK || !strings.Contains(peerRes.Body.String(), `"node-b"`) || strings.Contains(peerRes.Body.String(), `"node-a"`) || !strings.Contains(peerRes.Body.String(), `"name":"Peer B"`) || strings.Contains(peerRes.Body.String(), "secret-value") {
 		t.Fatalf("registered peers = %d %s", peerRes.Code, peerRes.Body)
 	}
 	allPeers := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-auto/peers", nil)
 	allPeers.Header.Set("Authorization", "Bearer test-static-key")
 	allPeersRes := httptest.NewRecorder()
 	handler.ServeHTTP(allPeersRes, allPeers)
-	if allPeersRes.Code != http.StatusOK || !strings.Contains(allPeersRes.Body.String(), `"node-a"`) || !strings.Contains(allPeersRes.Body.String(), `"node-b"`) {
+	if allPeersRes.Code != http.StatusOK || !strings.Contains(allPeersRes.Body.String(), `"node-a"`) || !strings.Contains(allPeersRes.Body.String(), `"node-b"`) || !strings.Contains(allPeersRes.Body.String(), `"name":"Peer B"`) || strings.Contains(allPeersRes.Body.String(), "secret-value") {
 		t.Fatalf("all registered peers = %d %s", allPeersRes.Code, allPeersRes.Body)
 	}
 }

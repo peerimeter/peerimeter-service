@@ -246,6 +246,29 @@ func (s *Store) ListRegisteredNodes(_ context.Context, networkID string) (map[st
 	return result, nil
 }
 
+// ListNodeNames returns only display names, never the node configuration documents.
+func (s *Store) ListNodeNames(_ context.Context, networkID string) (map[string]string, error) {
+	if !networking.ValidID(networkID) {
+		return nil, ErrInvalidID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.state.Networks[networkID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	names := make(map[string]string, len(n.Nodes))
+	for id, raw := range n.Nodes {
+		var config struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &config) == nil && config.Name != "" {
+			names[id] = config.Name
+		}
+	}
+	return names, nil
+}
+
 func (s *Store) ListNetworks(_ context.Context) (map[string]json.RawMessage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
