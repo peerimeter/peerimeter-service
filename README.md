@@ -284,8 +284,39 @@ registrations. A collision returns HTTP `409` with
 `{"code":"public_endpoint_conflict"}` so an agent can retry endpoint
 discovery using another WireGuard listen port. PostgreSQL also enforces this
 with a partial unique index; existing duplicate endpoints must be resolved
-before applying that migration. Registrations without a public endpoint are
-not subject to the uniqueness rule.
+before applying migration 003. Before upgrading an existing database, run this
+read-only query against the same database used by the service, as the table
+owner or another role that bypasses row-level security so it can see every
+registration:
+
+```sql
+SELECT network_id, document ->> 'public_endpoint' AS public_endpoint,
+       array_agg(node_id ORDER BY node_id) AS node_ids
+FROM registrations
+WHERE COALESCE(document ->> 'public_endpoint', '') <> ''
+GROUP BY network_id, document ->> 'public_endpoint'
+HAVING count(*) > 1;
+```
+
+An empty result means there are no conflicts for this index. For each returned
+row, identify the affected nodes and resolve the endpoint collision through
+your normal registration or data-management process before retrying. Do not
+remove a migration record or drop the index to bypass the constraint. If
+migration 003 stops, check the service or `migrate` command logs for the
+database error; with automatic migrations enabled, the service will not start
+until pending migrations succeed. Keep the service from repeatedly restarting,
+resolve the reported data or database issue, then run the service's
+`peerimeter-service migrate` command (or
+`docker compose run --rm peerimeter-service migrate` for Compose) and confirm
+it exits successfully. Goose applies migration 003 in a transaction, so a
+failed index creation does not leave that migration partly applied; earlier
+migrations may already have completed. Start the service again after a one-off
+migration command, then confirm readiness with
+`curl --fail-with-body --show-error` against
+`https://service.example.com/health`; expect HTTP 200 and
+`{"success":true}`. A 503 means PostgreSQL is unavailable; `/healthz` checks
+liveness only and does not verify database readiness.
+Registrations without a public endpoint are not subject to the uniqueness rule.
 
 The PostgreSQL backend supports STUN candidates observed from either a
 standalone socket or the active WireGuard socket, direct WireGuard rendezvous,
