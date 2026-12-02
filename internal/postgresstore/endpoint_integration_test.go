@@ -66,18 +66,25 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	b := registration(2, "198.51.100.2:51820")
 	call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
 	call(http.MethodPut, "/nodes/b/registration", b, http.StatusOK)
-	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "standalone_stun", "observed_at": now}
+	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "wireguard_socket_stun", "observed_at": now}
 	var node struct {
 		Public    string `json:"public_endpoint"`
 		Candidate struct {
 			Endpoint          string `json:"endpoint"`
 			WireGuardEndpoint string `json:"wireguard_endpoint"`
 			Revision          string `json:"revision"`
+			Source            string `json:"source"`
 		} `json:"endpoint_candidate"`
 	}
 	response := call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)
-	if err := json.Unmarshal(response, &node); err != nil || node.Public != a["public_endpoint"] || node.Candidate.Revision == "" {
+	if err := json.Unmarshal(response, &node); err != nil || node.Public != a["public_endpoint"] || node.Candidate.Revision == "" || node.Candidate.Source != "wireguard_socket_stun" {
 		t.Fatalf("candidate replaced the advertised fallback or lacks revision: %s", response)
+	}
+	candidateAuditQuery := url.Values{"node_id": {"a"}, "from": {now.Add(-time.Minute).Format(time.RFC3339Nano)},
+		"to": {time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)}}
+	candidateAudit := call(http.MethodGet, "/audit-events?"+candidateAuditQuery.Encode(), nil, http.StatusOK)
+	if !bytes.Contains(candidateAudit, []byte(`"kind":"endpoint_candidate_changed"`)) || !bytes.Contains(candidateAudit, []byte(`"source":"wireguard_socket_stun"`)) {
+		t.Fatalf("WireGuard socket candidate source missing from audit: %s", candidateAudit)
 	}
 	firstRevision := node.Candidate.Revision
 	a["public_endpoint"] = "198.51.100.20:51820"

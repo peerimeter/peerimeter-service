@@ -8,6 +8,16 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 )
 
+const (
+	CandidateSourceStandaloneSTUN      = "standalone_stun"
+	CandidateSourceWireGuardSocketSTUN = "wireguard_socket_stun"
+)
+
+// ValidCandidateSource reports whether the endpoint was observed by a supported STUN path.
+func ValidCandidateSource(source string) bool {
+	return source == CandidateSourceStandaloneSTUN || source == CandidateSourceWireGuardSocketSTUN
+}
+
 // EndpointCandidate records an observed public mapping and its WireGuard endpoint.
 type EndpointCandidate struct {
 	Endpoint          string    `json:"endpoint"`

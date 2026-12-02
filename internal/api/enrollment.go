@@ -61,8 +61,7 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		}
 		endpoint, err := netip.ParseAddrPort(candidate.Endpoint)
 		now := time.Now()
-		validSource := candidate.Source == "standalone_stun" || candidate.Source == "wireguard_socket_stun"
-		if err != nil || !validPublicEndpoint(candidate.Endpoint) || !endpoint.Addr().IsGlobalUnicast() || !validSource ||
+		if err != nil || !validPublicEndpoint(candidate.Endpoint) || !endpoint.Addr().IsGlobalUnicast() || !noderegistration.ValidCandidateSource(candidate.Source) ||
 			candidate.ObservedAt.Before(now.Add(-24*time.Hour)) || candidate.ObservedAt.After(now.Add(5*time.Minute)) {
 			writeError(w, http.StatusBadRequest, "endpoint candidate is invalid")
 			return
