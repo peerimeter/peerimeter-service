@@ -69,9 +69,7 @@ func testPostgresStartupFromRestoredBackup(t *testing.T) {
 	if err != nil || (parsedURL.Scheme != "postgres" && parsedURL.Scheme != "postgresql") || parsedURL.Path == "" {
 		t.Fatal("PEERIMETER_TEST_DATABASE_URL must be a PostgreSQL URL with a database name")
 	}
-	query := parsedURL.Query()
-	query.Del("dbname")
-	parsedURL.RawQuery = query.Encode()
+	parsedURL.RawQuery = withoutDatabaseNameQuery(parsedURL.RawQuery)
 	if _, err := exec.LookPath("pg_dump"); err != nil {
 		t.Fatalf("pg_dump is required for the PostgreSQL restore smoke test: %v", err)
 	}
@@ -152,6 +150,28 @@ func testPostgresStartupFromRestoredBackup(t *testing.T) {
 	}
 	defer closeRestoredStore()
 	assertRestoredAPIData(t, restoredCfg, restoredStore, networkID, nodeID)
+}
+
+func withoutDatabaseNameQuery(rawQuery string) string {
+	parts := strings.Split(rawQuery, "&")
+	filtered := parts[:0]
+	for _, part := range parts {
+		name, _, _ := strings.Cut(part, "=")
+		decodedName, err := url.QueryUnescape(name)
+		if err == nil && decodedName == "dbname" {
+			continue
+		}
+		filtered = append(filtered, part)
+	}
+	return strings.Join(filtered, "&")
+}
+
+func TestWithoutDatabaseNameQuery(t *testing.T) {
+	got := withoutDatabaseNameQuery("dbname=override&sslmode=verify-full&password=foo%20bar")
+	want := "sslmode=verify-full&password=foo%20bar"
+	if got != want {
+		t.Fatalf("withoutDatabaseNameQuery() = %q, want %q", got, want)
+	}
 }
 
 func restoredRecordIDs() (string, string) {
