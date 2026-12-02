@@ -81,8 +81,9 @@ stored event.
 
 A new node must first register without `endpoint_candidate`, then submit the
 candidate in a subsequent registration. Registration accepts an optional
-`endpoint_candidate` object with `endpoint`, `source: "standalone_stun"`, and
-`observed_at`. An optional
+`endpoint_candidate` object with `endpoint`, `observed_at`, and `source` set to
+`"standalone_stun"` or `"wireguard_socket_stun"`. The latter means the agent
+observed the mapping from the active WireGuard UDP socket. An optional
 `wireguard_endpoint` uses the observed IP with the agent's expected
 WireGuard port. The service records the observation, revision, and receipt
 time, with at most one new revision per node every two minutes.

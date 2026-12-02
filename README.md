@@ -287,8 +287,9 @@ with a partial unique index; existing duplicate endpoints must be resolved
 before applying that migration. Registrations without a public endpoint are
 not subject to the uniqueness rule.
 
-The PostgreSQL backend supports standalone STUN candidates, direct WireGuard
-rendezvous, directional health reports, and audit timelines. Apply the
+The PostgreSQL backend supports STUN candidates observed from either a
+standalone socket or the active WireGuard socket, direct WireGuard rendezvous,
+directional health reports, and audit timelines. Apply the
 migrations before deploying with automatic migrations disabled. The
 [endpoint recovery and audit API](docs/endpoint-audit.md) describes the
 endpoints, retention, and evidence model.
