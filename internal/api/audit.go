@@ -180,9 +180,9 @@ func (a *API) getAuditEvents(w http.ResponseWriter, r *http.Request) {
 	to, toErr := time.Parse(time.RFC3339Nano, values.Get("to"))
 	if fromErr != nil || toErr != nil || !from.Before(to) || to.Sub(from) > endpointaudit.MaxRange ||
 		(!hasCursor && from.Before(retentionCutoff)) || to.After(now.Add(time.Minute)) ||
-		!networking.ValidID(query.NetworkID) || !networking.ValidID(query.NodeID) ||
-		(query.PeerID != "" && (!networking.ValidID(query.PeerID) || query.PeerID == query.NodeID)) {
-		writeError(w, http.StatusBadRequest, "audit query requires a valid node and UTC range of at most seven days")
+		!networking.ValidID(query.NetworkID) || (query.NodeID != "" && !networking.ValidID(query.NodeID)) ||
+		(query.PeerID != "" && (query.NodeID == "" || !networking.ValidID(query.PeerID) || query.PeerID == query.NodeID)) {
+		writeError(w, http.StatusBadRequest, "audit query requires a valid network and UTC range of at most seven days")
 		return
 	}
 	query.From, query.To = from.UTC(), to.UTC()

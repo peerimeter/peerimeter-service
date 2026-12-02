@@ -116,7 +116,9 @@ func (s *Store) QueryAudit(ctx context.Context, query endpointaudit.Query) (endp
 	}
 	selectRows := db.Table("endpoint_audit").Select("id, document").
 		Where("network_id = ? AND received_at >= ? AND received_at < ? AND id > ? AND id <= ?", query.NetworkID, query.From, query.To, query.After, query.Until)
-	if query.PeerID == "" {
+	if query.NodeID == "" && query.PeerID == "" {
+		// A management query without a node ID returns the complete network audit.
+	} else if query.PeerID == "" {
 		selectRows = selectRows.Where("node_id = ?", query.NodeID)
 	} else {
 		low, high := endpointaudit.Pair(query.NodeID, query.PeerID)
