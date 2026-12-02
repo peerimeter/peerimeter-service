@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
 
 func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
@@ -85,5 +87,18 @@ func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
 	}
 	if _, err := store.GetNode(context.Background(), networkID, "node-0"); err != nil {
 		t.Fatalf("node config was not persisted: %v", err)
+	}
+	if err := store.PutNode(ctx, networkID, "node-0", json.RawMessage(`{"version":1,"name":"display-only","private_key":"must-not-leak"}`)); err != nil {
+		t.Fatalf("write node display name: %v", err)
+	}
+	names, err := store.ListNodeNames(ctx, networkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names["node-0"] != "display-only" {
+		t.Fatalf("node names = %#v", names)
+	}
+	if _, err := store.ListNodeNames(ctx, "missing-network"); err != configstore.ErrNotFound {
+		t.Fatalf("missing network error = %v, want ErrNotFound", err)
 	}
 }

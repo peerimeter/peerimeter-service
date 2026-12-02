@@ -33,6 +33,15 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		writeError(w, http.StatusInternalServerError, "could not list peers")
 		return
 	}
+	names, err := a.store.ListNodeNames(r.Context(), networkID)
+	if err != nil {
+		if !errors.Is(err, configstore.ErrNotFound) {
+			a.logger.ErrorContext(r.Context(), "list peer display names", "error", err)
+			writeError(w, http.StatusInternalServerError, "could not list peers")
+			return
+		}
+		names = nil
+	}
 	peers := make(map[string]json.RawMessage, len(nodes))
 	if excludedNodeID != "" {
 		if healthStore, ok := a.store.(peerHealthStore); ok {
@@ -57,6 +66,11 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			}
 		}
 	}
+	for id, name := range names {
+		if _, exists := peers[id]; exists {
+			peers[id] = withDisplayName(peers[id], name)
+		}
+	}
 	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
 		encoded, err := json.Marshal(peers)
 		if err == nil {
@@ -72,6 +86,23 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		Version int                        `json:"version"`
 		Peers   map[string]json.RawMessage `json:"peers"`
 	}{Version: 1, Peers: peers})
+}
+
+func withDisplayName(raw json.RawMessage, name string) json.RawMessage {
+	var registration map[string]json.RawMessage
+	if json.Unmarshal(raw, &registration) != nil || registration == nil {
+		return raw
+	}
+	encoded, err := json.Marshal(name)
+	if err != nil {
+		return raw
+	}
+	registration["name"] = encoded
+	updated, err := json.Marshal(registration)
+	if err != nil {
+		return raw
+	}
+	return updated
 }
 
 func withObservedPublicEndpoint(raw json.RawMessage, endpoint string) json.RawMessage {

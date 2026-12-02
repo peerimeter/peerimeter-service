@@ -90,6 +90,34 @@ func TestGetMissingConfig(t *testing.T) {
 	}
 }
 
+func TestListNodeNamesReturnsOnlyDisplayNames(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "config.json"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.CreateNetwork(ctx, "net-a", json.RawMessage(`{"id":"net-a","name":"mesh","cidr":"10.90.0.0/24"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutNode(ctx, "net-a", "node-a", json.RawMessage(`{"name":"Laptop","private_key":"secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutNode(ctx, "net-a", "node-b", json.RawMessage(`{"private_key":"secret"}`)); err != nil {
+		t.Fatal(err)
+	}
+	names, err := store.ListNodeNames(ctx, "net-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(names, map[string]string{"node-a": "Laptop"}) {
+		t.Fatalf("node names = %#v", names)
+	}
+	if _, err := store.ListNodeNames(ctx, "missing"); err != ErrNotFound {
+		t.Fatalf("missing network error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestDeleteNodeRemovesConfigAndRegistrationFiles(t *testing.T) {
 	root := t.TempDir()
 	store, err := Open(filepath.Join(root, "config.json"), 2)

@@ -27,6 +27,7 @@ type ConfigStore interface {
 	GetNetworkMetadata(context.Context, string) (json.RawMessage, error)
 	GetNode(context.Context, string, string) (json.RawMessage, error)
 	ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error)
+	ListNodeNames(context.Context, string) (map[string]string, error)
 	ListNetworks(context.Context) (map[string]json.RawMessage, error)
 	CreateNetwork(ctx context.Context, id string, value json.RawMessage) error
 	RegisterNode(ctx context.Context, networkID, nodeID string, value json.RawMessage) (json.RawMessage, error)

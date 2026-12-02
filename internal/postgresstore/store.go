@@ -437,6 +437,41 @@ func (s *Store) ListRegisteredNodes(ctx context.Context, networkID string) (map[
 	}
 	return result, nil
 }
+
+// ListNodeNames returns only display names in one query, never node configuration documents.
+func (s *Store) ListNodeNames(ctx context.Context, networkID string) (map[string]string, error) {
+	if !networking.ValidID(networkID) {
+		return nil, configstore.ErrInvalidID
+	}
+	type resultRow struct {
+		NodeID *string
+		Config datatypes.JSON
+	}
+	var rows []resultRow
+	err := s.db.WithContext(ctx).Table("networks AS network").
+		Select("nodes.node_id, nodes.config").
+		Joins("LEFT JOIN nodes ON nodes.network_id = network.id").
+		Where("network.id = ?", networkID).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, configstore.ErrNotFound
+	}
+	names := make(map[string]string, len(rows))
+	for _, row := range rows {
+		if row.NodeID == nil || len(row.Config) == 0 {
+			continue
+		}
+		var config struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(row.Config, &config) == nil && config.Name != "" {
+			names[*row.NodeID] = config.Name
+		}
+	}
+	return names, nil
+}
 func (s *Store) ListNetworks(ctx context.Context) (map[string]json.RawMessage, error) {
 	var rows []networkRow
 	if err := s.db.WithContext(ctx).Where("metadata IS NOT NULL").Find(&rows).Error; err != nil {
