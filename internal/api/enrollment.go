@@ -21,8 +21,12 @@ import (
 
 func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 	networkID, nodeID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
-	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
-		writeError(w, http.StatusBadRequest, "networkID and nodeID are invalid")
+	if !networking.ValidID(networkID) {
+		writeValidationError(w, http.StatusBadRequest, "networkID and nodeID are invalid", validationIssue{code: "invalid_network_id", field: "network_id"})
+		return
+	}
+	if !networking.ValidID(nodeID) {
+		writeValidationError(w, http.StatusBadRequest, "networkID and nodeID are invalid", validationIssue{code: "invalid_node_id", field: "node_id"})
 		return
 	}
 	ctx := auditRequestContext(r)
@@ -39,17 +43,17 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 	var registration nodeRegistration
-	if !a.decodeJSONOrWriteError(w, r, &registration, "node registration is invalid") {
+	if !a.decodeJSONWithValidationError(w, r, &registration, "node registration is invalid") {
 		return
 	}
-	if !validRegistration(registration) {
-		writeError(w, http.StatusBadRequest, "node registration is invalid")
+	if issue := registrationValidationIssue(registration); issue.code != "" {
+		writeValidationError(w, http.StatusBadRequest, "node registration is invalid", issue)
 		return
 	}
 	if registration.PublicEndpoint != "" {
 		endpoint, err := netip.ParseAddrPort(registration.PublicEndpoint)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "node registration is invalid")
+			writeValidationError(w, http.StatusBadRequest, "node registration is invalid", validationIssue{code: "invalid_public_endpoint", field: "public_endpoint"})
 			return
 		}
 		registration.PublicEndpoint = endpoint.String()
@@ -63,14 +67,14 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		if err != nil || !validPublicEndpoint(candidate.Endpoint) || !endpoint.Addr().IsGlobalUnicast() || !noderegistration.ValidCandidateSource(candidate.Source) ||
 			candidate.ObservedAt.Before(now.Add(-24*time.Hour)) || candidate.ObservedAt.After(now.Add(5*time.Minute)) {
-			writeError(w, http.StatusBadRequest, "endpoint candidate is invalid")
+			writeValidationError(w, http.StatusBadRequest, "endpoint candidate is invalid", validationIssue{code: "invalid_endpoint_candidate", field: "endpoint_candidate"})
 			return
 		}
 		candidate.Endpoint = endpoint.String()
 		if candidate.WireGuardEndpoint != "" {
 			target, err := netip.ParseAddrPort(candidate.WireGuardEndpoint)
 			if err != nil || target.Addr() != endpoint.Addr() || target.Port() == 0 {
-				writeError(w, http.StatusBadRequest, "WireGuard candidate must use the observed address")
+				writeValidationError(w, http.StatusBadRequest, "WireGuard candidate must use the observed address", validationIssue{code: "invalid_wireguard_endpoint", field: "endpoint_candidate.wireguard_endpoint"})
 				return
 			}
 			candidate.WireGuardEndpoint = target.String()
@@ -84,7 +88,7 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 			rejection = ""
 			writeError(w, http.StatusNotFound, "network not found")
 		case errors.Is(err, noderegistration.ErrInvalidRegistration):
-			writeError(w, http.StatusBadRequest, "node registration is invalid")
+			writeValidationError(w, http.StatusBadRequest, "node registration is invalid", validationIssue{code: "invalid_registration"})
 		case errors.Is(err, configstore.ErrNodeConflict):
 			writeError(w, http.StatusConflict, "node ID is registered with another public key")
 		case errors.Is(err, configstore.ErrDuplicateKey):
@@ -111,10 +115,32 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func validRegistration(registration nodeRegistration) bool {
-	return registration.Version == 1 && validAgentCLIVersion(registration.AgentCLIVersion) &&
-		validWireGuardKey(registration.PublicKey) && validListenPort(registration.ListenPort) &&
-		validPrimaryInterface(registration.PrimaryInterface) && validLocalPrefixes(registration.LocalAddresses) &&
-		validPublicEndpoint(registration.PublicEndpoint)
+	return registrationValidationIssue(registration).code == ""
+}
+
+func registrationValidationIssue(registration nodeRegistration) validationIssue {
+	if registration.Version != 1 {
+		return validationIssue{code: "unsupported_version", field: "version"}
+	}
+	if !validAgentCLIVersion(registration.AgentCLIVersion) {
+		return validationIssue{code: "invalid_agent_cli_version", field: "agent_cli_version"}
+	}
+	if !validWireGuardKey(registration.PublicKey) {
+		return validationIssue{code: "invalid_public_key", field: "public_key"}
+	}
+	if !validListenPort(registration.ListenPort) {
+		return validationIssue{code: "invalid_listen_port", field: "listen_port"}
+	}
+	if !validPrimaryInterface(registration.PrimaryInterface) {
+		return validationIssue{code: "invalid_primary_interface", field: "primary_interface"}
+	}
+	if !validLocalPrefixes(registration.LocalAddresses) {
+		return validationIssue{code: "invalid_local_addresses", field: "local_addresses"}
+	}
+	if !validPublicEndpoint(registration.PublicEndpoint) {
+		return validationIssue{code: "invalid_public_endpoint", field: "public_endpoint"}
+	}
+	return validationIssue{}
 }
 
 func validAgentCLIVersion(version string) bool {

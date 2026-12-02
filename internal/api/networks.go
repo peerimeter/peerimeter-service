@@ -43,11 +43,11 @@ func (a *API) getNetworkMetadata(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createNetwork(w http.ResponseWriter, r *http.Request) {
 	var request networkRequest
-	if !a.decodeJSONOrWriteError(w, r, &request, "body must contain version, id, name and cidr") {
+	if !a.decodeJSONWithValidationError(w, r, &request, "body must contain version, id, name and cidr") {
 		return
 	}
-	if !validNetworkRequest(request) {
-		writeError(w, http.StatusBadRequest, "network version, id or name is invalid")
+	if issue := networkRequestValidationIssue(request); issue.code != "" {
+		writeValidationError(w, http.StatusBadRequest, "network version, id or name is invalid", issue)
 		return
 	}
 	canonical, err := json.Marshal(request)
@@ -56,7 +56,7 @@ func (a *API) createNetwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := networking.NetworkPrefix(json.RawMessage(canonical)); err != nil {
-		writeError(w, http.StatusBadRequest, "cidr must be a canonical private IPv4 network between /8 and /30")
+		writeValidationError(w, http.StatusBadRequest, "cidr must be a canonical private IPv4 network between /8 and /30", validationIssue{code: "invalid_network_cidr", field: "cidr"})
 		return
 	}
 	if err := a.store.CreateNetwork(r.Context(), request.ID, canonical); err != nil {
@@ -75,7 +75,20 @@ func (a *API) createNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func validNetworkRequest(request networkRequest) bool {
+	return networkRequestValidationIssue(request).code == ""
+}
+
+func networkRequestValidationIssue(request networkRequest) validationIssue {
+	if request.Version != 1 {
+		return validationIssue{code: "unsupported_version", field: "version"}
+	}
+	if !networking.ValidID(request.ID) {
+		return validationIssue{code: "invalid_network_id", field: "id"}
+	}
 	validName := strings.TrimSpace(request.Name) != "" && len(request.Name) <= 128 &&
 		!strings.ContainsAny(request.Name, "\r\n\x00")
-	return request.Version == 1 && networking.ValidID(request.ID) && validName
+	if !validName {
+		return validationIssue{code: "invalid_network_name", field: "name"}
+	}
+	return validationIssue{}
 }

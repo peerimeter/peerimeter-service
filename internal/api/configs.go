@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
@@ -137,6 +139,78 @@ func (a *API) decodeJSONOrWriteError(w http.ResponseWriter, r *http.Request, dst
 		return false
 	}
 	return true
+}
+
+func (a *API) decodeJSONWithValidationError(w http.ResponseWriter, r *http.Request, dst any, invalidMessage string) bool {
+	err := decodeStrictJSON(w, r, dst)
+	if err == nil {
+		return true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		a.writePutResult(w, err)
+		return false
+	}
+
+	issue := validationIssue{code: "invalid_request_body"}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syntaxErr):
+		issue.code = "invalid_json"
+	case errors.As(err, &typeErr):
+		issue.code = "invalid_field_type"
+		issue.field = jsonFieldName(dst, typeErr.Field)
+	}
+	writeValidationError(w, http.StatusBadRequest, invalidMessage, issue)
+	return false
+}
+
+func jsonFieldName(value any, fieldPath string) string {
+	if fieldPath == "" {
+		return ""
+	}
+	valueType := reflect.TypeOf(value)
+	for valueType.Kind() == reflect.Pointer {
+		valueType = valueType.Elem()
+	}
+	parts := strings.Split(fieldPath, ".")
+	for index, part := range parts {
+		if valueType.Kind() != reflect.Struct {
+			return ""
+		}
+		field, ok := valueType.FieldByName(part)
+		if !ok {
+			field, ok = fieldByJSONName(valueType, part)
+			if !ok {
+				return ""
+			}
+		}
+		jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
+		if jsonName == "-" {
+			return ""
+		}
+		if jsonName == "" {
+			jsonName = part
+		}
+		parts[index] = jsonName
+		valueType = field.Type
+		for valueType.Kind() == reflect.Pointer || valueType.Kind() == reflect.Slice || valueType.Kind() == reflect.Array {
+			valueType = valueType.Elem()
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+func fieldByJSONName(valueType reflect.Type, name string) (reflect.StructField, bool) {
+	for index := 0; index < valueType.NumField(); index++ {
+		field := valueType.Field(index)
+		jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
+		if jsonName == name {
+			return field, true
+		}
+	}
+	return reflect.StructField{}, false
 }
 
 func (a *API) writePutResult(w http.ResponseWriter, err error) {

@@ -508,6 +508,128 @@ func TestCreateNetworkRejectsInvalidCIDR(t *testing.T) {
 	}
 }
 
+func TestCreateNetworkValidationErrorsHaveStableCodes(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example")
+	tests := []struct {
+		name       string
+		body       string
+		code       string
+		field      string
+		wantError  string
+		mustRedact string
+	}{
+		{
+			name:      "malformed JSON",
+			body:      `{"version":1,"id":]`,
+			code:      "invalid_json",
+			wantError: "body must contain version, id, name and cidr",
+		},
+		{
+			name:       "wrong field type",
+			body:       `{"version":1,"id":123,"name":"Home","cidr":"10.90.0.0/24"}`,
+			code:       "invalid_field_type",
+			field:      "id",
+			wantError:  "body must contain version, id, name and cidr",
+			mustRedact: "123",
+		},
+		{
+			name:      "unsupported version",
+			body:      `{"version":2,"id":"home","name":"Home","cidr":"10.90.0.0/24"}`,
+			code:      "unsupported_version",
+			field:     "version",
+			wantError: "network version, id or name is invalid",
+		},
+		{
+			name:      "invalid network ID",
+			body:      `{"version":1,"id":"../home","name":"Home","cidr":"10.90.0.0/24"}`,
+			code:      "invalid_network_id",
+			field:     "id",
+			wantError: "network version, id or name is invalid",
+		},
+		{
+			name:      "invalid network name",
+			body:      `{"version":1,"id":"home","name":"  ","cidr":"10.90.0.0/24"}`,
+			code:      "invalid_network_name",
+			field:     "name",
+			wantError: "network version, id or name is invalid",
+		},
+		{
+			name:      "invalid CIDR",
+			body:      `{"version":1,"id":"home","name":"Home","cidr":"10.90.0.1/24"}`,
+			code:      "invalid_network_cidr",
+			field:     "cidr",
+			wantError: "cidr must be a canonical private IPv4 network between /8 and /30",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/networks", strings.NewReader(test.body))
+			request.Header.Set("Authorization", "Bearer test-static-key")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", response.Code, response.Body)
+			}
+			var body struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+				Field string `json:"field"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode error response: %v", err)
+			}
+			if body.Code != test.code || body.Field != test.field || body.Error != test.wantError {
+				t.Fatalf("error response = %#v", body)
+			}
+			if test.mustRedact != "" && strings.Contains(response.Body.String(), test.mustRedact) {
+				t.Fatalf("error response leaked request value %q: %s", test.mustRedact, response.Body)
+			}
+		})
+	}
+}
+
+func TestRegisterNodeValidationErrorIdentifiesListenPort(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example")
+	create := httptest.NewRequest(http.MethodPost, "/api/v1/networks", strings.NewReader(`{"version":1,"id":"home","name":"Home","cidr":"10.90.0.0/24"}`))
+	create.Header.Set("Authorization", "Bearer test-static-key")
+	created := httptest.NewRecorder()
+	handler.ServeHTTP(created, create)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create network status = %d: %s", created.Code, created.Body)
+	}
+
+	keyBytes := make([]byte, 32)
+	keyBytes[0] = 1
+	requestBody, err := json.Marshal(nodeRegistration{
+		Version:          1,
+		PublicKey:        base64.StdEncoding.EncodeToString(keyBytes),
+		ListenPort:       0,
+		PrimaryInterface: "eth0",
+		LocalAddresses:   []string{"192.168.1.12/24"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/networks/home/nodes/node-a/registration", strings.NewReader(string(requestBody)))
+	request.Header.Set("Authorization", "Bearer test-static-key")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("registration status = %d, want 400: %s", response.Code, response.Body)
+	}
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+		Field string `json:"field"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if body.Code != "invalid_listen_port" || body.Field != "listen_port" || body.Error != "node registration is invalid" {
+		t.Fatalf("error response = %#v", body)
+	}
+}
+
 func TestPutNodeAcceptsJSONDuplicateKeys(t *testing.T) {
 	handler := newTestAPI(t, "https://service.example")
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-auto/nodes/node-a/config", strings.NewReader(`{"version":1,"name":"old","name":"new"}`))
