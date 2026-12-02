@@ -44,6 +44,15 @@ jobs:
         run: test -z "$(gofmt -l $(rg --files -g '*.go'))"
       - name: Vet
         run: go vet ./...
+      - name: Install PostgreSQL 18 client utilities
+        run: |
+          if ! command -v pg_dump >/dev/null || ! pg_dump --version | grep -q ' 18\.'; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y postgresql-common ca-certificates
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y postgresql-client-18
+          fi
       - name: Test
         run: go test -race ./...
       - name: Build binary
