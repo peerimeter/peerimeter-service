@@ -35,24 +35,8 @@ func runServer() error {
 	defer closeStore()
 
 	server := &http.Server{
-		Addr: net.JoinHostPort(cfg.ListenAddr, cfg.Port),
-		Handler: api.NewWithAuth(api.Options{
-			Key:                cfg.APIKey,
-			PublicURL:          cfg.PublicAPIURL,
-			Store:              store,
-			Logger:             logger,
-			RequireHTTPS:       cfg.RequireHTTPS,
-			CORSAllowedOrigins: strings.Split(cfg.CORSAllowedOrigins, ","),
-			Auth: api.AuthOptions{
-				PasswordLogin: cfg.IsPasswordLoginEnabled(),
-				SessionSecret: cfg.AuthSessionSecret,
-				GitHub: api.GitHubConfig{
-					ClientID: cfg.GitHubClientID, ClientSecret: cfg.GitHubClientSecret,
-					Organization: cfg.GitHubOrganization, Team: cfg.GitHubTeam,
-					DashboardURL: cfg.GitHubDashboardURL, SessionSecret: cfg.AuthSessionSecret,
-				},
-			},
-		}),
+		Addr:              net.JoinHostPort(cfg.ListenAddr, cfg.Port),
+		Handler:           newAPIHandler(cfg, logger, store),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -83,6 +67,26 @@ func runServer() error {
 		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
 	return nil
+}
+
+func newAPIHandler(cfg config.Config, logger *slog.Logger, store api.ConfigStore) http.Handler {
+	return api.NewWithAuth(api.Options{
+		Key:                cfg.APIKey,
+		PublicURL:          cfg.PublicAPIURL,
+		Store:              store,
+		Logger:             logger,
+		RequireHTTPS:       cfg.RequireHTTPS,
+		CORSAllowedOrigins: strings.Split(cfg.CORSAllowedOrigins, ","),
+		Auth: api.AuthOptions{
+			PasswordLogin: cfg.IsPasswordLoginEnabled(),
+			SessionSecret: cfg.AuthSessionSecret,
+			GitHub: api.GitHubConfig{
+				ClientID: cfg.GitHubClientID, ClientSecret: cfg.GitHubClientSecret,
+				Organization: cfg.GitHubOrganization, Team: cfg.GitHubTeam,
+				DashboardURL: cfg.GitHubDashboardURL, SessionSecret: cfg.AuthSessionSecret,
+			},
+		},
+	})
 }
 
 func startAuditRetention(ctx context.Context, store api.ConfigStore, logger *slog.Logger) func() {

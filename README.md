@@ -412,6 +412,14 @@ Stop PostgreSQL with `devbox run postgres-down`. Its data stays in the ignored
 `.devbox/virtenv/postgresql/data` directory. The socket uses a short path under
 `$TMPDIR` for compatibility with Unix socket path limits.
 
+The PostgreSQL integration suite also creates an isolated database, dumps it,
+restores it into a second database, and opens the restored store through the
+service API. It checks `/health` and reads saved network and node configuration
+after restart. Install `pg_dump` and `pg_restore` from PostgreSQL 18 client
+utilities; CI installs the matching client for its PostgreSQL 18 service.
+The role in `PEERIMETER_TEST_DATABASE_URL` must be allowed to create and drop
+temporary databases on that server.
+
 The local `.env.example` values are for development only. `.env` is ignored by
 Git. `make run` starts the `serve` command and binds to `127.0.0.1` by default;
 the container overrides this with `0.0.0.0` inside its isolated network
