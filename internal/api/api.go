@@ -210,6 +210,19 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	}{Error: message})
 }
 
+type validationIssue struct {
+	code  string
+	field string
+}
+
+func writeValidationError(w http.ResponseWriter, status int, message string, issue validationIssue) {
+	writeJSON(w, status, struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+		Field string `json:"field,omitempty"`
+	}{Error: message, Code: issue.code, Field: issue.field})
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
