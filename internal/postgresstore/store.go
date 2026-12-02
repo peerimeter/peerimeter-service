@@ -91,26 +91,34 @@ func Migrate(databaseURL string, options ...TLSOptions) error {
 }
 
 func (s *Store) migrate() error {
-	sqlDB, err := s.db.DB()
+	provider, err := s.migrationProvider()
 	if err != nil {
-		return fmt.Errorf("get PostgreSQL connection pool: %w", err)
-	}
-	migrations, err := fs.Sub(migrationFiles, "migrations")
-	if err != nil {
-		return fmt.Errorf("open embedded PostgreSQL migrations: %w", err)
-	}
-	locker, err := lock.NewPostgresSessionLocker()
-	if err != nil {
-		return fmt.Errorf("configure PostgreSQL migration lock: %w", err)
-	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations, goose.WithSessionLocker(locker))
-	if err != nil {
-		return fmt.Errorf("configure PostgreSQL migrations: %w", err)
+		return err
 	}
 	if _, err := provider.Up(context.Background()); err != nil {
 		return fmt.Errorf("apply PostgreSQL migrations: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) migrationProvider() (*goose.Provider, error) {
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("get PostgreSQL connection pool: %w", err)
+	}
+	migrations, err := fs.Sub(migrationFiles, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("open embedded PostgreSQL migrations: %w", err)
+	}
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return nil, fmt.Errorf("configure PostgreSQL migration lock: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations, goose.WithSessionLocker(locker))
+	if err != nil {
+		return nil, fmt.Errorf("configure PostgreSQL migrations: %w", err)
+	}
+	return provider, nil
 }
 
 func firstTLSOptions(options []TLSOptions) TLSOptions {
