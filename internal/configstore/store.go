@@ -514,9 +514,6 @@ func (s *Store) deleteNodeFiles(networkID, nodeID string, next fileState) (bool,
 			staged = append(staged, removal)
 		}
 	}
-	if err := s.persistAllRegistrations(next.Networks); err != nil {
-		return false, errors.Join(err, restoreStagedRemovals(staged))
-	}
 	committed, err := s.persist(next)
 	if err != nil {
 		if committed {
@@ -527,17 +524,6 @@ func (s *Store) deleteNodeFiles(networkID, nodeID string, next fileState) (bool,
 	}
 	removeStagedBackups(staged)
 	return true, nil
-}
-
-func (s *Store) persistAllRegistrations(networks map[string]network) error {
-	for networkID, currentNetwork := range networks {
-		for nodeID, registration := range currentNetwork.Registrations {
-			if _, err := s.persistRegistration(networkID, nodeID, registration); err != nil {
-				return fmt.Errorf("persist remaining peer registration: %w", err)
-			}
-		}
-	}
-	return nil
 }
 
 func removeStagedBackups(staged []stagedRemoval) {
