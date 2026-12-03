@@ -68,16 +68,18 @@ type Event struct {
 type Query struct {
 	NetworkID, NodeID, PeerID string
 	From, To                  time.Time
-	After, Until              int64
+	After, Before, Until      int64
+	Descending                bool
 	Limit                     int
 }
 
 type Page struct {
-	Version   int     `json:"version"`
-	Events    []Event `json:"events"`
-	NextAfter int64   `json:"next_after"`
-	Until     int64   `json:"until"`
-	More      bool    `json:"more"`
+	Version    int     `json:"version"`
+	Events     []Event `json:"events"`
+	NextAfter  int64   `json:"next_after"`
+	NextBefore int64   `json:"next_before,omitempty"`
+	Until      int64   `json:"until"`
+	More       bool    `json:"more"`
 }
 
 func StableID(fields ...string) string {

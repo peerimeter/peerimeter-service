@@ -115,7 +115,14 @@ func (s *Store) QueryAudit(ctx context.Context, query endpointaudit.Query) (endp
 		}
 	}
 	selectRows := db.Table("endpoint_audit").Select("id, document").
-		Where("network_id = ? AND received_at >= ? AND received_at < ? AND id > ? AND id <= ?", query.NetworkID, query.From, query.To, query.After, query.Until)
+		Where("network_id = ? AND received_at >= ? AND received_at < ? AND id <= ?", query.NetworkID, query.From, query.To, query.Until)
+	if query.Descending {
+		if query.Before > 0 {
+			selectRows = selectRows.Where("id < ?", query.Before)
+		}
+	} else {
+		selectRows = selectRows.Where("id > ?", query.After)
+	}
 	if query.NodeID == "" && query.PeerID == "" {
 		// A management query without a node ID returns the complete network audit.
 	} else if query.PeerID == "" {
@@ -124,12 +131,16 @@ func (s *Store) QueryAudit(ctx context.Context, query endpointaudit.Query) (endp
 		low, high := endpointaudit.Pair(query.NodeID, query.PeerID)
 		selectRows = selectRows.Where("peer_low = ? AND peer_high = ?", low, high)
 	}
-	rows, err := selectRows.Order("id").Limit(query.Limit + 1).Rows()
+	order := "id"
+	if query.Descending {
+		order = "id DESC"
+	}
+	rows, err := selectRows.Order(order).Limit(query.Limit + 1).Rows()
 	if err != nil {
 		return endpointaudit.Page{}, err
 	}
 	defer rows.Close()
-	page := endpointaudit.Page{Version: 1, Events: []endpointaudit.Event{}, NextAfter: query.After, Until: query.Until}
+	page := endpointaudit.Page{Version: 1, Events: []endpointaudit.Event{}, NextAfter: query.After, NextBefore: query.Before, Until: query.Until}
 	for rows.Next() {
 		if len(page.Events) == query.Limit {
 			page.More = true
@@ -146,7 +157,11 @@ func (s *Store) QueryAudit(ctx context.Context, query endpointaudit.Query) (endp
 		}
 		event.ID = id
 		page.Events = append(page.Events, event)
-		page.NextAfter = id
+		if query.Descending {
+			page.NextBefore = id
+		} else {
+			page.NextAfter = id
+		}
 	}
 	return page, rows.Err()
 }

@@ -161,4 +161,42 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	if bytes.Contains(history, []byte(`"revalidation_offers"`)) {
 		t.Fatalf("old peer key remained eligible for revalidation: %s", history)
 	}
+
+	pagedEvents := make([]endpointaudit.Event, 205)
+	for i := range pagedEvents {
+		pagedEvents[i] = endpointaudit.Event{
+			Version: 1, EventID: endpointaudit.StableID("descending-page", fmt.Sprint(i)), Kind: "sync_started",
+			Origin: "service", NetworkID: network, NodeID: "desc-pagination", OccurredAt: time.Now().UTC(),
+		}
+	}
+	if err := store.AppendAudit(ctx, network, pagedEvents); err != nil {
+		t.Fatal(err)
+	}
+	descendingQuery := url.Values{
+		"from":    {time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)},
+		"to":      {time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)},
+		"node_id": {"desc-pagination"},
+		"order":   {"desc"},
+	}
+	var newest endpointaudit.Page
+	if err := json.Unmarshal(call(http.MethodGet, "/audit-events?"+descendingQuery.Encode(), nil, http.StatusOK), &newest); err != nil {
+		t.Fatal(err)
+	}
+	if len(newest.Events) != endpointaudit.MaxPage || !newest.More || newest.NextBefore != newest.Events[len(newest.Events)-1].ID {
+		t.Fatalf("descending first page cursor = %+v", newest)
+	}
+	for i := 1; i < len(newest.Events); i++ {
+		if newest.Events[i-1].ID <= newest.Events[i].ID {
+			t.Fatalf("descending page is not newest first: %d then %d", newest.Events[i-1].ID, newest.Events[i].ID)
+		}
+	}
+	descendingQuery.Set("before", fmt.Sprint(newest.NextBefore))
+	descendingQuery.Set("until", fmt.Sprint(newest.Until))
+	var older endpointaudit.Page
+	if err := json.Unmarshal(call(http.MethodGet, "/audit-events?"+descendingQuery.Encode(), nil, http.StatusOK), &older); err != nil {
+		t.Fatal(err)
+	}
+	if len(older.Events) != 5 || older.Events[0].ID >= newest.Events[len(newest.Events)-1].ID || older.More {
+		t.Fatalf("descending continuation page = %+v", older)
+	}
 }
