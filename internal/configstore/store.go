@@ -20,15 +20,16 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("configuration not found")
-	ErrInvalidID         = errors.New("network or node ID is invalid")
-	ErrExists            = errors.New("network already exists")
-	ErrNoAddress         = noderegistration.ErrNoAddress
-	ErrNodeConflict      = noderegistration.ErrNodeConflict
-	ErrDuplicateKey      = noderegistration.ErrDuplicateKey
-	ErrDuplicateEndpoint = noderegistration.ErrDuplicateEndpoint
-	ErrCIDROverlap       = errors.New("network CIDR overlaps another network")
-	ErrInvalidNetwork    = errors.New("network configuration is invalid")
+	ErrNotFound              = errors.New("configuration not found")
+	ErrInvalidID             = errors.New("network or node ID is invalid")
+	ErrExists                = errors.New("network already exists")
+	ErrNoAddress             = noderegistration.ErrNoAddress
+	ErrNodeConflict          = noderegistration.ErrNodeConflict
+	ErrRevocationKeyConflict = noderegistration.ErrRevocationKeyConflict
+	ErrDuplicateKey          = noderegistration.ErrDuplicateKey
+	ErrDuplicateEndpoint     = noderegistration.ErrDuplicateEndpoint
+	ErrCIDROverlap           = errors.New("network CIDR overlaps another network")
+	ErrInvalidNetwork        = errors.New("network configuration is invalid")
 )
 
 type operationKind uint8
@@ -39,6 +40,7 @@ const (
 	operationCreateNetwork
 	operationRegisterNode
 	operationDeleteNode
+	operationDeleteNodeIfRevocationKey
 )
 
 type fileState struct {
@@ -54,12 +56,13 @@ type network struct {
 }
 
 type write struct {
-	kind      operationKind
-	networkID string
-	nodeID    string
-	value     json.RawMessage
-	response  chan json.RawMessage
-	result    chan error
+	kind                  operationKind
+	networkID             string
+	nodeID                string
+	value                 json.RawMessage
+	expectedRevocationKey string
+	response              chan json.RawMessage
+	result                chan error
 }
 
 // Store serializes writes through one bounded in-memory queue. It provides
@@ -229,6 +232,23 @@ func (s *Store) GetNode(_ context.Context, networkID, nodeID string) (json.RawMe
 	return append(json.RawMessage(nil), value...), nil
 }
 
+func (s *Store) GetRegistration(_ context.Context, networkID, nodeID string) (json.RawMessage, error) {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return nil, ErrInvalidID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.state.Networks[networkID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	value, ok := n.Registrations[nodeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return append(json.RawMessage(nil), value...), nil
+}
+
 func (s *Store) ListRegisteredNodes(_ context.Context, networkID string) (map[string]json.RawMessage, error) {
 	if !networking.ValidID(networkID) {
 		return nil, ErrInvalidID
@@ -323,6 +343,13 @@ func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error 
 	return s.submit(ctx, write{kind: operationDeleteNode, networkID: networkID, nodeID: nodeID, result: make(chan error, 1)})
 }
 
+func (s *Store) DeleteNodeIfRevocationKey(ctx context.Context, networkID, nodeID, expectedKey string) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) || expectedKey == "" {
+		return ErrInvalidID
+	}
+	return s.submit(ctx, write{kind: operationDeleteNodeIfRevocationKey, networkID: networkID, nodeID: nodeID, expectedRevocationKey: expectedKey, result: make(chan error, 1)})
+}
+
 func (s *Store) submit(ctx context.Context, op write) error {
 	select {
 	case <-ctx.Done():
@@ -393,9 +420,16 @@ func (s *Store) apply(op write) error {
 			n.Nodes = make(map[string]json.RawMessage)
 		}
 		n.Nodes[op.nodeID] = append(json.RawMessage(nil), op.value...)
-	case operationDeleteNode:
+	case operationDeleteNode, operationDeleteNodeIfRevocationKey:
 		if len(n.Registrations[op.nodeID]) == 0 && len(n.Nodes[op.nodeID]) == 0 {
 			return ErrNotFound
+		}
+		if op.kind == operationDeleteNodeIfRevocationKey {
+			var registration map[string]json.RawMessage
+			var revocationKey string
+			if json.Unmarshal(n.Registrations[op.nodeID], &registration) != nil || json.Unmarshal(registration["revocation_key"], &revocationKey) != nil || revocationKey != op.expectedRevocationKey {
+				return ErrRevocationKeyConflict
+			}
 		}
 		delete(n.Nodes, op.nodeID)
 		delete(n.Registrations, op.nodeID)
@@ -451,7 +485,7 @@ func (s *Store) persistOperation(op write, next fileState, current network) erro
 		committed, err = s.persistNode(op.networkID, op.nodeID, op.value)
 	case operationRegisterNode:
 		committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
-	case operationDeleteNode:
+	case operationDeleteNode, operationDeleteNodeIfRevocationKey:
 		committed, err = s.deleteNodeFiles(op.networkID, op.nodeID, next)
 	default:
 		committed, err = s.persist(next)

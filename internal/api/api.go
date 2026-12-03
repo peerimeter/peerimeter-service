@@ -26,12 +26,14 @@ type ConfigStore interface {
 	GetNetwork(context.Context, string) (json.RawMessage, error)
 	GetNetworkMetadata(context.Context, string) (json.RawMessage, error)
 	GetNode(context.Context, string, string) (json.RawMessage, error)
+	GetRegistration(context.Context, string, string) (json.RawMessage, error)
 	ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error)
 	ListNodeNames(context.Context, string) (map[string]string, error)
 	ListNetworks(context.Context) (map[string]json.RawMessage, error)
 	CreateNetwork(ctx context.Context, id string, value json.RawMessage) error
 	RegisterNode(ctx context.Context, networkID, nodeID string, value json.RawMessage) (json.RawMessage, error)
 	DeleteNode(context.Context, string, string) error
+	DeleteNodeIfRevocationKey(context.Context, string, string, string) error
 	PutNetwork(ctx context.Context, id string, value json.RawMessage) error
 	PutNode(ctx context.Context, networkID, nodeID string, value json.RawMessage) error
 }
@@ -120,6 +122,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/audit-events", a.putAuditEvents)
 		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/audit-events", a.getAuditEvents)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.registerNode)
+		r.Delete("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.unregisterNode)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.putNode)
 		r.With(a.authenticateManagement).Delete("/api/v1/networks/{networkID}/nodes/{nodeID}", a.deleteNode)
 	})
@@ -209,6 +212,13 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, struct {
 		Error string `json:"error"`
 	}{Error: message})
+}
+
+func writeErrorCode(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}{Error: message, Code: code})
 }
 
 type validationIssue struct {
