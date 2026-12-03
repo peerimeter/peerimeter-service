@@ -271,7 +271,8 @@ token. Requests and responses use JSON. Config and registration documents use
 | `GET` | `/api/v1/networks/{networkID}/peers` | List registered node documents for the dashboard. |
 | `GET` / `PUT` | `/api/v1/networks/{networkID}/nodes/{nodeID}/config` | Read or replace a node config document. |
 | `GET` | `/api/v1/networks/{networkID}/nodes/{nodeID}/peers` | List other registered node documents, excluding `{nodeID}`. |
-| `PUT` | `/api/v1/networks/{networkID}/nodes/{nodeID}/registration` | Register a node and allocate its tunnel address. |
+| `PUT` | `/api/v1/networks/{networkID}/nodes/{nodeID}/registration` | Register a node and allocate its tunnel address. Agent registrations may include an immutable `revocation_key`. |
+| `DELETE` | `/api/v1/networks/{networkID}/nodes/{nodeID}/registration` | Unregister this node using its registered self-unregistration signing key and network token. |
 | `GET` | `/api/v1/join-bundle?network_id={networkID}` | Create a Base64URL-encoded agent join bundle. |
 
 `PUT` config requests accept any JSON object with `"version": 1`; the service

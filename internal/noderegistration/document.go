@@ -12,12 +12,13 @@ import (
 )
 
 var (
-	ErrInvalidRegistration = errors.New("invalid node registration")
-	ErrDuplicateKey        = errors.New("WireGuard public key is already registered in this network")
-	ErrDuplicateEndpoint   = errors.New("public endpoint is already registered in this network")
-	ErrNodeConflict        = errors.New("node ID is already registered with a different public key")
-	ErrNoAddress           = errors.New("network has no available node addresses")
-	ErrInvalidAddressPool  = errors.New("network has no valid address pool")
+	ErrInvalidRegistration   = errors.New("invalid node registration")
+	ErrDuplicateKey          = errors.New("WireGuard public key is already registered in this network")
+	ErrDuplicateEndpoint     = errors.New("public endpoint is already registered in this network")
+	ErrNodeConflict          = errors.New("node ID is already registered with a different public key")
+	ErrRevocationKeyConflict = errors.New("node revocation key cannot be changed by network registration")
+	ErrNoAddress             = errors.New("network has no available node addresses")
+	ErrInvalidAddressPool    = errors.New("network has no valid address pool")
 )
 
 const maximumRegistrations = 1024
@@ -65,6 +66,20 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 	if previous, exists := registrations[nodeID]; exists {
 		if !hasMatchingPublicKey(current, previous) {
 			return nil, ErrNodeConflict
+		}
+		var old map[string]json.RawMessage
+		_ = json.Unmarshal(previous, &old)
+		var oldKey, nextKey string
+		_ = json.Unmarshal(old["revocation_key"], &oldKey)
+		_ = json.Unmarshal(current["revocation_key"], &nextKey)
+		if oldKey != "" && nextKey != "" && oldKey != nextKey {
+			return nil, ErrRevocationKeyConflict
+		}
+		if oldKey != "" && nextKey == "" {
+			current["revocation_key"] = append(json.RawMessage(nil), old["revocation_key"]...)
+		}
+		if oldKey == "" && nextKey != "" {
+			return nil, ErrRevocationKeyConflict
 		}
 		preserveExistingAddress(current, previous)
 	} else {

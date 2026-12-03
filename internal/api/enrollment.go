@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -91,6 +92,8 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 			writeValidationError(w, http.StatusBadRequest, "node registration is invalid", validationIssue{code: "invalid_registration"})
 		case errors.Is(err, configstore.ErrNodeConflict):
 			writeError(w, http.StatusConflict, "node ID is registered with another public key")
+		case errors.Is(err, configstore.ErrRevocationKeyConflict):
+			writeErrorCode(w, http.StatusConflict, "revocation_key_conflict", "node revocation key cannot be changed; remove and rejoin this node to rotate it")
 		case errors.Is(err, configstore.ErrDuplicateKey):
 			writeError(w, http.StatusConflict, "public key is already registered in this network")
 		case errors.Is(err, configstore.ErrDuplicateEndpoint):
@@ -127,6 +130,12 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	}
 	if !validWireGuardKey(registration.PublicKey) {
 		return validationIssue{code: "invalid_public_key", field: "public_key"}
+	}
+	if registration.RevocationKey != "" {
+		key, err := base64.StdEncoding.Strict().DecodeString(registration.RevocationKey)
+		if err != nil || len(key) != ed25519.PublicKeySize || allZero(key) || base64.StdEncoding.EncodeToString(key) != registration.RevocationKey {
+			return validationIssue{code: "invalid_revocation_key", field: "revocation_key"}
+		}
 	}
 	if !validListenPort(registration.ListenPort) {
 		return validationIssue{code: "invalid_listen_port", field: "listen_port"}
@@ -212,6 +221,7 @@ type nodeRegistration struct {
 	Version           int                                 `json:"version"`
 	AgentCLIVersion   string                              `json:"agent_cli_version,omitempty"`
 	PublicKey         string                              `json:"public_key"`
+	RevocationKey     string                              `json:"revocation_key,omitempty"`
 	ListenPort        int                                 `json:"listen_port"`
 	PrimaryInterface  string                              `json:"primary_interface"`
 	LocalAddresses    []string                            `json:"local_addresses"`

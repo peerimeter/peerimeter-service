@@ -416,6 +416,21 @@ func (s *Store) GetNode(ctx context.Context, networkID, nodeID string) (json.Raw
 	}
 	return json.RawMessage(row.Config), nil
 }
+
+func (s *Store) GetRegistration(ctx context.Context, networkID, nodeID string) (json.RawMessage, error) {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return nil, configstore.ErrInvalidID
+	}
+	var row registrationRow
+	err := s.db.WithContext(ctx).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, configstore.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(row.Document), nil
+}
 func (s *Store) ListRegisteredNodes(ctx context.Context, networkID string) (map[string]json.RawMessage, error) {
 	if !networking.ValidID(networkID) {
 		return nil, configstore.ErrInvalidID
@@ -618,5 +633,36 @@ func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error 
 			return configstore.ErrNotFound
 		}
 		return nil
+	})
+}
+
+func (s *Store) DeleteNodeIfRevocationKey(ctx context.Context, networkID, nodeID, expectedKey string) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) || expectedKey == "" {
+		return configstore.ErrInvalidID
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND metadata IS NOT NULL", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var registration registrationRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&registration).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var document struct {
+			RevocationKey string `json:"revocation_key"`
+		}
+		if err := json.Unmarshal(registration.Document, &document); err != nil || document.RevocationKey != expectedKey {
+			return configstore.ErrRevocationKeyConflict
+		}
+		if err := tx.Delete(&registration).Error; err != nil {
+			return err
+		}
+		var node nodeRow
+		return tx.Where("network_id = ? AND node_id = ?", networkID, nodeID).Delete(&node).Error
 	})
 }
