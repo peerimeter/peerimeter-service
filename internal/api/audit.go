@@ -172,14 +172,15 @@ func (a *API) getAuditEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	values := r.URL.Query()
-	query := endpointaudit.Query{NetworkID: chi.URLParam(r, "networkID"), NodeID: values.Get("node_id"), PeerID: values.Get("peer_id"), Limit: endpointaudit.MaxPage}
+	query := endpointaudit.Query{NetworkID: chi.URLParam(r, "networkID"), NodeID: values.Get("node_id"), PeerID: values.Get("peer_id"), Descending: values.Get("order") == "desc", Limit: endpointaudit.MaxPage}
 	now := time.Now().UTC()
 	retentionCutoff := now.Add(-endpointaudit.Retention)
-	hasCursor := values.Get("after") != "" || values.Get("until") != ""
+	hasCursor := values.Get("after") != "" || values.Get("before") != "" || values.Get("until") != ""
 	from, fromErr := time.Parse(time.RFC3339Nano, values.Get("from"))
 	to, toErr := time.Parse(time.RFC3339Nano, values.Get("to"))
 	if fromErr != nil || toErr != nil || !from.Before(to) || to.Sub(from) > endpointaudit.MaxRange ||
 		(!hasCursor && from.Before(retentionCutoff)) || to.After(now.Add(time.Minute)) ||
+		(values.Get("order") != "" && values.Get("order") != "asc" && values.Get("order") != "desc") ||
 		!networking.ValidID(query.NetworkID) || (query.NodeID != "" && !networking.ValidID(query.NodeID)) ||
 		(query.PeerID != "" && (query.NodeID == "" || !networking.ValidID(query.PeerID) || query.PeerID == query.NodeID)) {
 		writeError(w, http.StatusBadRequest, "audit query requires a valid network and UTC range of at most seven days")
@@ -189,7 +190,7 @@ func (a *API) getAuditEvents(w http.ResponseWriter, r *http.Request) {
 	if query.From.Before(retentionCutoff) {
 		query.From = retentionCutoff
 	}
-	for key, destination := range map[string]*int64{"after": &query.After, "until": &query.Until} {
+	for key, destination := range map[string]*int64{"after": &query.After, "before": &query.Before, "until": &query.Until} {
 		if raw := values.Get(key); raw != "" {
 			parsed, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || parsed < 0 {
@@ -199,7 +200,9 @@ func (a *API) getAuditEvents(w http.ResponseWriter, r *http.Request) {
 			*destination = parsed
 		}
 	}
-	if query.Until != 0 && query.Until < query.After {
+	if (query.After != 0 && query.Before != 0) ||
+		(query.Descending && query.After != 0) || (!query.Descending && query.Before != 0) ||
+		(query.Until != 0 && (query.Until < query.After || query.Before > query.Until)) {
 		writeError(w, http.StatusBadRequest, "audit cursor is invalid")
 		return
 	}

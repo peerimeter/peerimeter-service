@@ -59,6 +59,9 @@ Query `GET /api/v1/networks/{networkID}/audit-events` with `node_id`, `from`,
 and `to` (RFC 3339). Add `peer_id` for the unordered pair timeline. The query
 returns up to 200 records in append order. While `more` is true, supply
 `after=next_after` and the same `until` watermark returned by the first page.
+Set `order=desc` to read newest events first; while `more` is true, continue
+with `before=next_before` and the same `until` watermark. Ascending append order
+remains the default.
 For incremental reads, omit `until` and continue after the last receipt ID.
 Per-network appends serialize visibility, so new commits enter after the
 pagination watermark. Retention is 30 days with a query range of seven days.
