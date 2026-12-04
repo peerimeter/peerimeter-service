@@ -97,6 +97,9 @@ func (a *API) validBearerTokenRequest(r *http.Request) bool {
 	if !ok {
 		return false
 	}
+	if !a.allowCLICredentialLookup(a.clientAddress(r), time.Now()) {
+		return false
+	}
 	valid, err := store.AuthenticateCLICredential(r.Context(), hashCLISecret(provided), networkID, time.Now())
 	return err == nil && valid
 }
