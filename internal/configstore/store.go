@@ -522,13 +522,26 @@ func (s *Store) persistOperation(op write, next fileState, current network) erro
 	case operationRegisterNode:
 		committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
 	case operationPatchNode:
-		if op.address != nil {
+		if op.address != nil && (op.mtu != nil || op.keepAlive != nil) {
+			prevReg, hadReg := s.state.Networks[op.networkID].Registrations[op.nodeID]
+			regCommitted, regErr := s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
+			if regErr != nil {
+				return regErr
+			}
+			nodeCommitted, nodeErr := s.persistNode(op.networkID, op.nodeID, current.Nodes[op.nodeID])
+			if nodeErr != nil {
+				if regCommitted && hadReg {
+					if _, restoreErr := s.persistRegistration(op.networkID, op.nodeID, prevReg); restoreErr != nil {
+						return errors.Join(nodeErr, fmt.Errorf("rollback registration after node persist failure: %w", restoreErr))
+					}
+				}
+				return nodeErr
+			}
+			committed = regCommitted && nodeCommitted
+		} else if op.address != nil {
 			committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
-		}
-		if err == nil && (op.mtu != nil || op.keepAlive != nil) {
-			var nodeCommitted bool
-			nodeCommitted, err = s.persistNode(op.networkID, op.nodeID, current.Nodes[op.nodeID])
-			committed = committed || nodeCommitted
+		} else if op.mtu != nil || op.keepAlive != nil {
+			committed, err = s.persistNode(op.networkID, op.nodeID, current.Nodes[op.nodeID])
 		}
 	case operationDeleteNode, operationDeleteNodeIfRevocationKey:
 		committed, err = s.deleteNodeFiles(op.networkID, op.nodeID, next)
