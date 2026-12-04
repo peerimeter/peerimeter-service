@@ -39,6 +39,7 @@ type ConfigStore interface {
 	DeleteNodeIfRevocationKey(context.Context, string, string, string) error
 	PutNetwork(ctx context.Context, id string, value json.RawMessage) error
 	PutNode(ctx context.Context, networkID, nodeID string, value json.RawMessage) error
+	PatchNode(ctx context.Context, networkID, nodeID string, address *netip.Addr, mtu, keepAlive *int) error
 }
 
 type API struct {
@@ -166,6 +167,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.registerNode)
 		r.Delete("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.unregisterNode)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.putNode)
+		r.With(a.authenticateManagement).Patch("/api/v1/networks/{networkID}/nodes/{nodeID}", a.patchNode)
 		r.With(a.authenticateManagement).Delete("/api/v1/networks/{networkID}/nodes/{nodeID}", a.deleteNode)
 	})
 	return r

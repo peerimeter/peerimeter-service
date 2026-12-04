@@ -50,3 +50,23 @@ func TestHasOverlappingNetwork(t *testing.T) {
 		})
 	}
 }
+
+func TestValidHostAddress(t *testing.T) {
+	prefix := netip.MustParsePrefix("10.90.0.0/24")
+	tests := []struct {
+		addr string
+		want bool
+	}{
+		{"10.90.0.1", true},
+		{"10.90.0.254", true},
+		{"10.90.0.0", false},
+		{"10.90.0.255", false},
+		{"10.90.1.1", false},
+		{"fd00::1", false},
+	}
+	for _, tc := range tests {
+		if got := ValidHostAddress(prefix, netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Fatalf("ValidHostAddress(%s, %s) = %v, want %v", prefix, tc.addr, got, tc.want)
+		}
+	}
+}

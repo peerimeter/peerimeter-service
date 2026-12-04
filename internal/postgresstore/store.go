@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -612,6 +613,56 @@ func (s *Store) PutNode(ctx context.Context, networkID, nodeID string, value jso
 		return configstore.ErrInvalidID
 	}
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"config"})}).Create(&nodeRow{NetworkID: networkID, NodeID: nodeID, Config: datatypes.JSON(value)}).Error
+}
+
+// PatchNode atomically validates and updates a registered node's tunnel_address and/or config settings.
+func (s *Store) PatchNode(ctx context.Context, networkID, nodeID string, address *netip.Addr, mtu, keepAlive *int) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return configstore.ErrInvalidID
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND metadata IS NOT NULL", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var rows []registrationRow
+		if err := tx.Where("network_id = ?", networkID).Find(&rows).Error; err != nil {
+			return err
+		}
+		registrations := make(map[string]json.RawMessage, len(rows))
+		for _, row := range rows {
+			registrations[row.NodeID] = json.RawMessage(row.Document)
+		}
+		if len(registrations[nodeID]) == 0 {
+			return configstore.ErrNotFound
+		}
+		if address != nil {
+			updated, err := noderegistration.UpdateAddress(nodeID, *address, json.RawMessage(network.Metadata), registrations)
+			if err != nil {
+				return err
+			}
+			if err := tx.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, nodeID).Update("document", datatypes.JSON(updated)).Error; err != nil {
+				return err
+			}
+		}
+		if mtu != nil || keepAlive != nil {
+			var existing nodeRow
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&existing).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			merged, err := noderegistration.MergeNodeSettings(json.RawMessage(existing.Config), mtu, keepAlive)
+			if err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"config"})}).Create(&nodeRow{NetworkID: networkID, NodeID: nodeID, Config: datatypes.JSON(merged)}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error {

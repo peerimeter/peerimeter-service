@@ -19,6 +19,8 @@ var (
 	ErrRevocationKeyConflict = errors.New("node revocation key cannot be changed by network registration")
 	ErrNoAddress             = errors.New("network has no available node addresses")
 	ErrInvalidAddressPool    = errors.New("network has no valid address pool")
+	ErrInvalidTunnelAddress  = errors.New("tunnel address is not a valid host address in the network CIDR")
+	ErrAddressConflict       = errors.New("tunnel address is already assigned to another node")
 )
 
 const maximumRegistrations = 1024
@@ -165,4 +167,61 @@ func nextAvailableAddress(metadata json.RawMessage, registrations map[string]jso
 		return netip.Addr{}, ErrNoAddress
 	}
 	return address, nil
+}
+
+// UpdateAddress validates and updates a registered node's tunnel_address.
+func UpdateAddress(nodeID string, address netip.Addr, metadata json.RawMessage, registrations map[string]json.RawMessage) (json.RawMessage, error) {
+	existing, ok := registrations[nodeID]
+	if !ok {
+		return nil, ErrInvalidRegistration
+	}
+	prefix, err := networking.NetworkPrefix(metadata)
+	if err != nil {
+		return nil, ErrInvalidAddressPool
+	}
+	if !networking.ValidHostAddress(prefix, address) {
+		return nil, ErrInvalidTunnelAddress
+	}
+	for otherID, registration := range registrations {
+		if otherID == nodeID {
+			continue
+		}
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(registration, &doc) != nil {
+			continue
+		}
+		var raw string
+		if json.Unmarshal(doc["tunnel_address"], &raw) != nil {
+			continue
+		}
+		if parsed, err := netip.ParseAddr(raw); err == nil && parsed == address {
+			return nil, ErrAddressConflict
+		}
+	}
+	var current map[string]json.RawMessage
+	if err := json.Unmarshal(existing, &current); err != nil || current == nil {
+		return nil, ErrInvalidRegistration
+	}
+	encoded, _ := json.Marshal(address.String())
+	current["tunnel_address"] = encoded
+	return json.Marshal(current)
+}
+
+// MergeNodeSettings merges optional MTU and keepalive overrides into an existing node config JSON document.
+func MergeNodeSettings(existing json.RawMessage, mtu, keepAlive *int) (json.RawMessage, error) {
+	configMap := map[string]json.RawMessage{"version": json.RawMessage("1")}
+	if len(existing) > 0 {
+		var decoded map[string]json.RawMessage
+		if json.Unmarshal(existing, &decoded) == nil && decoded != nil {
+			configMap = decoded
+			configMap["version"] = json.RawMessage("1")
+		}
+	}
+	if mtu != nil {
+		configMap["mtu"], _ = json.Marshal(*mtu)
+	}
+	if keepAlive != nil {
+		configMap["keepalive"], _ = json.Marshal(*keepAlive)
+	}
+	return json.Marshal(configMap)
 }

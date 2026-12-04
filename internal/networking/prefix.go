@@ -65,6 +65,19 @@ func NextAddress(prefix netip.Prefix, used map[netip.Addr]bool) (netip.Addr, boo
 	return netip.Addr{}, false
 }
 
+// ValidHostAddress reports whether address is a usable host IPv4 address within prefix.
+func ValidHostAddress(prefix netip.Prefix, address netip.Addr) bool {
+	if !prefix.IsValid() || !address.Is4() || !prefix.Contains(address) {
+		return false
+	}
+	base := prefix.Masked().Addr().As4()
+	first := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	last := first | uint32((1<<(32-prefix.Bits()))-1)
+	raw := address.As4()
+	num := uint32(raw[0])<<24 | uint32(raw[1])<<16 | uint32(raw[2])<<8 | uint32(raw[3])
+	return num > first && num < last
+}
+
 func isPrivateIPv4(prefix netip.Prefix) bool {
 	for _, raw := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		block := netip.MustParsePrefix(raw)

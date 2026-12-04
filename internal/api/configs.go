@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"strings"
 
@@ -71,6 +72,61 @@ func (a *API) putNode(w http.ResponseWriter, r *http.Request) {
 		err = a.store.PutNode(r.Context(), chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID"), value)
 	}
 	a.writePutResult(w, err)
+}
+
+type patchNodeRequest struct {
+	TunnelAddress *string `json:"tunnel_address,omitempty"`
+	MTU           *int    `json:"mtu,omitempty"`
+	KeepAlive     *int    `json:"keepalive,omitempty"`
+}
+
+func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
+	networkID, nodeID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		writeError(w, http.StatusBadRequest, "networkID and nodeID are invalid")
+		return
+	}
+	var req patchNodeRequest
+	if err := decodeStrictJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid node settings payload")
+		return
+	}
+	if req.TunnelAddress == nil && req.MTU == nil && req.KeepAlive == nil {
+		writeError(w, http.StatusBadRequest, "at least one setting must be provided")
+		return
+	}
+	if req.MTU != nil && (*req.MTU < 576 || *req.MTU > 65535) {
+		writeError(w, http.StatusBadRequest, "mtu must be between 576 and 65535")
+		return
+	}
+	if req.KeepAlive != nil && (*req.KeepAlive < 0 || *req.KeepAlive > 65535) {
+		writeError(w, http.StatusBadRequest, "keepalive must be between 0 and 65535")
+		return
+	}
+	var parsedAddress *netip.Addr
+	if req.TunnelAddress != nil {
+		addr, err := netip.ParseAddr(strings.TrimSpace(*req.TunnelAddress))
+		if err != nil || !addr.Is4() {
+			writeError(w, http.StatusBadRequest, "tunnel_address must be a valid IPv4 address")
+			return
+		}
+		parsedAddress = &addr
+	}
+	if err := a.store.PatchNode(r.Context(), networkID, nodeID, parsedAddress, req.MTU, req.KeepAlive); err != nil {
+		switch {
+		case errors.Is(err, configstore.ErrNotFound):
+			writeError(w, http.StatusNotFound, "node registration not found")
+		case errors.Is(err, configstore.ErrInvalidTunnelAddress):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, configstore.ErrAddressConflict):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			a.logger.Error("patch node", "error", err)
+			writeError(w, http.StatusInternalServerError, "could not update node settings")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
 }
 
 func (a *API) deleteNode(w http.ResponseWriter, r *http.Request) {
