@@ -448,6 +448,8 @@ PEERIMETER_TEST_DATABASE_URL='postgresql://user:password@host:5432/test?sslmode=
 | `PEERIMETER_DATABASE_URL` | Compose builds a URL from the `POSTGRES_*` variables | PostgreSQL connection URL; required when the service backend is `postgres`. Remote connections require `sslmode=verify-full`, unless `PEERIMETER_DATABASE_ALLOW_SSLMODE_REQUIRE=true`; local development can use `sslmode=disable`. |
 | `PEERIMETER_DATABASE_CA_CERT` | Empty | Optional PEM CA certificate added to the system trust store for PostgreSQL TLS verification. |
 | `PEERIMETER_DATABASE_ALLOW_SSLMODE_REQUIRE` | `false` | Explicitly allow `sslmode=require`, which encrypts the connection but does not verify the server certificate. Does not allow remote `sslmode=disable`. |
+| `PEERIMETER_ENDPOINT_AUDIT_CLEANUP_ENABLED` | `true` | Run hourly endpoint audit retention and row-limit cleanup. Set to `false` to disable the scheduled cleanup. |
+| `PEERIMETER_ENDPOINT_AUDIT_MAX_ROWS` | `500000` | Maximum endpoint audit rows retained by cleanup; must be greater than zero. |
 | `PEERIMETER_DATA_FILE` | `/var/lib/peerimeter/config.json` | File-backend path. Sibling `nodes/` and `registrations/` directories are included. |
 | `POSTGRES_USER` | `peerimeter` in Compose | User for the bundled PostgreSQL service. |
 | `POSTGRES_PASSWORD` | Local-only Compose fallback | Set a unique high-entropy password for deployment. |

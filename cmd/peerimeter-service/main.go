@@ -45,7 +45,7 @@ func runServer() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	stopAudit := startAuditRetention(ctx, store, logger)
+	stopAudit := startAuditRetention(ctx, store, cfg.EndpointAuditCleanupEnabled, cfg.EndpointAuditMaxRows, logger)
 	defer stopAudit()
 	shutdownResult := make(chan error, 1)
 	go func() {
@@ -89,9 +89,13 @@ func newAPIHandler(cfg config.Config, logger *slog.Logger, store api.ConfigStore
 	})
 }
 
-func startAuditRetention(ctx context.Context, store api.ConfigStore, logger *slog.Logger) func() {
+func startAuditRetention(ctx context.Context, store api.ConfigStore, enabled bool, maxRows int, logger *slog.Logger) func() {
+	if !enabled {
+		logger.Info("endpoint audit cleanup is disabled")
+		return func() {}
+	}
 	pruner, ok := store.(interface {
-		PruneEndpointAudit(context.Context, time.Time) error
+		PruneEndpointAudit(context.Context, time.Time, int) error
 	})
 	if !ok {
 		return func() {}
@@ -104,7 +108,7 @@ func startAuditRetention(ctx context.Context, store api.ConfigStore, logger *slo
 		defer tick.Stop()
 		for ctx.Err() == nil {
 			pruneCtx, finish := context.WithTimeout(ctx, 30*time.Second)
-			err := pruner.PruneEndpointAudit(pruneCtx, time.Now().UTC().Add(-endpointaudit.Retention))
+			err := pruner.PruneEndpointAudit(pruneCtx, time.Now().UTC().Add(-endpointaudit.Retention), maxRows)
 			finish()
 			if err != nil && ctx.Err() == nil {
 				logger.Warn("prune endpoint audit", "error", err)
