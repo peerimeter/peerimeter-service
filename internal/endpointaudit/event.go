@@ -28,6 +28,7 @@ func ValidID(value string) bool {
 }
 
 const Retention = 30 * 24 * time.Hour
+const MaxRows = 500_000
 const MaxRange = 7 * 24 * time.Hour
 const MaxPage = 200
 const MaxAgentEventsPerMinute = 2048
