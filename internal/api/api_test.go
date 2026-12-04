@@ -47,7 +47,7 @@ func TestCORSAllowsConfiguredOriginAndAuthorizationPreflight(t *testing.T) {
 	if got := result.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
 		t.Fatalf("allow-credentials = %q, want true", got)
 	}
-	if got := result.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, PUT, DELETE, OPTIONS" {
+	if got := result.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, PUT, PATCH, DELETE, OPTIONS" {
 		t.Fatalf("allow-methods = %q", got)
 	}
 	if got := result.Header().Get("Access-Control-Allow-Headers"); got != "Authorization, Content-Type" {
@@ -1030,5 +1030,21 @@ func TestNodeMetadataRegistrationAndPatchSettings(t *testing.T) {
 	handler.ServeHTTP(bcastRes, bcastReq)
 	if bcastRes.Code != http.StatusBadRequest {
 		t.Fatalf("broadcast patch = %d, want 400", bcastRes.Code)
+	}
+}
+
+func TestCORSPreflightAllowsPatch(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example", "https://dashboard.example")
+	req := httptest.NewRequest(http.MethodOptions, "/api/v1/networks/net-meta/nodes/node-1", nil)
+	req.Header.Set("Origin", "https://dashboard.example")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPatch)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("CORS preflight status = %d, want 204", res.Code)
+	}
+	allowMethods := res.Header().Get("Access-Control-Allow-Methods")
+	if !strings.Contains(allowMethods, http.MethodPatch) {
+		t.Fatalf("Access-Control-Allow-Methods = %q, want PATCH included", allowMethods)
 	}
 }
