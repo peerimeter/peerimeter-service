@@ -24,7 +24,28 @@ type auditRow struct {
 }
 
 func (s *Store) PruneEndpointAudit(ctx context.Context, before time.Time) error {
-	return s.db.WithContext(ctx).Exec("DELETE FROM endpoint_audit WHERE received_at < ?", before).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockEndpointAuditPruning(tx); err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM endpoint_audit WHERE received_at < ?", before).Error; err != nil {
+			return err
+		}
+		return trimEndpointAudit(tx)
+	})
+}
+
+func lockEndpointAuditPruning(tx *gorm.DB) error {
+	return tx.Exec("SELECT pg_advisory_xact_lock(96317, 0)").Error
+}
+
+func trimEndpointAudit(tx *gorm.DB) error {
+	return tx.Exec(`
+		DELETE FROM endpoint_audit
+		WHERE id NOT IN (
+			SELECT id FROM endpoint_audit ORDER BY id DESC LIMIT ?
+		)
+	`, endpointaudit.MaxRows).Error
 }
 
 func (s *Store) PreviouslyVerified(ctx context.Context, network, node string, since time.Time) ([]endpointaudit.Event, error) {
