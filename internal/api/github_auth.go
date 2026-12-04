@@ -64,7 +64,8 @@ func (a *API) authGitHubLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
 		return
 	}
-	state, err := signPayload(a.sessionSecret, "peerimeter-github-state-v1", oauthStateClaims{Nonce: browserNonce, ExpiresAt: time.Now().Add(authStateLifetime).Unix()})
+	stateClaims := oauthStateClaims{Nonce: browserNonce, ExpiresAt: time.Now().Add(authStateLifetime).Unix(), ReturnTo: validCLIReturnPath(r.URL.Query().Get("return_to"))}
+	state, err := signPayload(a.sessionSecret, "peerimeter-github-state-v1", stateClaims)
 	if err != nil {
 		a.logger.ErrorContext(r.Context(), "sign GitHub OAuth state", "error", err)
 		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
@@ -125,7 +126,11 @@ func (a *API) authGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not create session", http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, strings.TrimRight(a.auth.config.DashboardURL, "/"), http.StatusFound)
+	returnTo := pending.ReturnTo
+	if returnTo == "" {
+		returnTo = "/"
+	}
+	http.Redirect(w, r, strings.TrimRight(a.auth.config.DashboardURL, "/")+returnTo, http.StatusFound)
 }
 
 func clearOAuthStateCookie(w http.ResponseWriter) {
@@ -177,6 +182,20 @@ func (a *API) setSessionCookie(w http.ResponseWriter, claims sessionClaims) erro
 type oauthStateClaims struct {
 	Nonce     string `json:"nonce"`
 	ExpiresAt int64  `json:"expires_at"`
+	ReturnTo  string `json:"return_to,omitempty"`
+}
+
+func validCLIReturnPath(raw string) string {
+	parsed, err := url.ParseRequestURI(raw)
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" || parsed.Path != "/" {
+		return ""
+	}
+	query := parsed.Query()
+	requestID := query.Get("cli_request")
+	if len(query) != 1 || requestID == "" || !pkceValuePattern.MatchString(requestID) {
+		return ""
+	}
+	return "/?cli_request=" + url.QueryEscape(requestID)
 }
 
 func signPayload(secret, purpose string, payload any) (string, error) {

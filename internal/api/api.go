@@ -7,10 +7,13 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	corsorigin "github.com/peerimeter/peerimeter-service/internal/origin"
 )
 
@@ -39,20 +42,37 @@ type ConfigStore interface {
 }
 
 type API struct {
-	key            string
-	publicURL      string
-	requireHTTPS   bool
-	store          ConfigStore
-	logger         *slog.Logger
-	allowedOrigins map[string]bool
-	auth           *GitHubAuth
-	passwordLogin  bool
-	sessionSecret  string
+	key               string
+	publicURL         string
+	dashboardURL      string
+	requireHTTPS      bool
+	store             ConfigStore
+	logger            *slog.Logger
+	allowedOrigins    map[string]bool
+	auth              *GitHubAuth
+	passwordLogin     bool
+	sessionSecret     string
+	cliExchangeMu     sync.Mutex
+	cliExchangeIPs    map[string]cliExchangeWindow
+	trustedProxyCIDRs []netip.Prefix
+}
+
+// CLIAuthStore persists one-time CLI authorizations and revocable credentials.
+type CLIAuthStore interface {
+	CreateCLIAuthorization(context.Context, cliauth.Request) error
+	GetCLIAuthorization(context.Context, string) (cliauth.Request, error)
+	ApproveCLIAuthorization(context.Context, string, string, string, []string, string, time.Time) error
+	DenyCLIAuthorization(context.Context, string, time.Time) error
+	ExchangeCLIAuthCode(context.Context, string, string, string, string, string, time.Time) (cliauth.Credential, error)
+	ListCLICredentials(context.Context, string) ([]cliauth.Credential, error)
+	RevokeCLICredential(context.Context, string, string, time.Time) error
+	AuthenticateCLICredential(context.Context, string, string, time.Time) (bool, error)
 }
 
 type AuthOptions struct {
 	PasswordLogin bool
 	SessionSecret string
+	DashboardURL  string
 	GitHub        GitHubConfig
 	GitHubAuth    *GitHubAuth
 }
@@ -65,6 +85,7 @@ type Options struct {
 	RequireHTTPS       bool
 	Auth               AuthOptions
 	CORSAllowedOrigins []string
+	TrustedProxyCIDRs  []string
 }
 
 func New(options Options) http.Handler {
@@ -81,17 +102,35 @@ func NewWithAuth(options Options) http.Handler {
 	if sessionSecret == "" {
 		sessionSecret = deriveSessionSecret(key)
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret}
+	dashboardURL := strings.TrimSpace(authOptions.DashboardURL)
+	if dashboardURL == "" {
+		dashboardURL = authOptions.GitHub.DashboardURL
+	}
+	if dashboardURL == "" {
+		dashboardURL = strings.TrimRight(publicURL, "/")
+	}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow)}
+	for _, cidr := range options.TrustedProxyCIDRs {
+		if network, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err == nil {
+			a.trustedProxyCIDRs = append(a.trustedProxyCIDRs, network.Masked())
+		}
+	}
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {
 			a.auth = NewGitHubAuth(authOptions.GitHub)
+		}
+		if a.dashboardURL != "" {
+			a.auth.config.DashboardURL = a.dashboardURL
 		}
 	}
 	for _, raw := range options.CORSAllowedOrigins {
 		if normalized, err := corsorigin.Normalize(raw); err == nil {
 			a.allowedOrigins[normalized] = true
 		}
+	}
+	if normalized, err := corsorigin.Normalize(a.dashboardURL); err == nil {
+		a.allowedOrigins[normalized] = true
 	}
 	r := chi.NewRouter()
 	r.Use(a.cors)
@@ -103,11 +142,13 @@ func NewWithAuth(options Options) http.Handler {
 	r.Get("/api/v1/auth/session", a.getAuthSession)
 	r.Get("/auth/github/login", a.authGitHubLogin)
 	r.Get("/auth/github/callback", a.authGitHubCallback)
+	r.Post("/api/v1/cli/authorization", a.createCLIAuthorization)
+	r.Post("/api/v1/cli/token", a.exchangeCLIAuthCode)
 	r.Post("/api/v1/auth/logout", a.authLogout)
 	r.Group(func(r chi.Router) {
 		r.Use(a.authenticate)
 		r.Get("/api/v1/version", a.getVersion)
-		r.Get("/api/v1/join-bundle", a.joinBundle)
+		r.With(a.authenticateManagement).Get("/api/v1/join-bundle", a.joinBundle)
 		r.Get("/api/v1/networks", a.listNetworks)
 		r.Post("/api/v1/networks", a.createNetwork)
 		r.Get("/api/v1/networks/{networkID}", a.getNetworkMetadata)
@@ -121,6 +162,11 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/peer-health", a.listPeerHealth)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/audit-events", a.putAuditEvents)
 		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/audit-events", a.getAuditEvents)
+		r.With(a.authenticateManagement).Get("/api/v1/cli/authorization/{requestID}", a.getCLIAuthorization)
+		r.With(a.authenticateManagement).Post("/api/v1/cli/authorization/{requestID}/approve", a.approveCLIAuthorization)
+		r.With(a.authenticateManagement).Post("/api/v1/cli/authorization/{requestID}/deny", a.denyCLIAuthorization)
+		r.With(a.authenticateManagement).Get("/api/v1/cli/credentials", a.listCLICredentials)
+		r.With(a.authenticateManagement).Delete("/api/v1/cli/credentials/{credentialID}", a.revokeCLICredential)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.registerNode)
 		r.Delete("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.unregisterNode)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.putNode)

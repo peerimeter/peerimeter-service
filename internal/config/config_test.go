@@ -9,13 +9,14 @@ func TestLoadEnvironment(t *testing.T) {
 	t.Setenv("PEERIMETER_PUBLIC_API_URL", "https://api.example.test")
 	t.Setenv("PEERIMETER_REQUIRE_HTTPS", "true")
 	t.Setenv("PEERIMETER_CORS_ALLOWED_ORIGINS", "https://dashboard.example.test, https://admin.example.test")
+	t.Setenv("PEERIMETER_TRUSTED_PROXY_CIDRS", "192.0.2.0/24,2001:db8::/32")
 	t.Setenv("PORT", "9090")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.APIKey != "test-api-key" || cfg.DataFile != "/tmp/config.json" || cfg.ListenAddr != "0.0.0.0" || cfg.PublicAPIURL != "https://api.example.test" || !cfg.RequireHTTPS || cfg.CORSAllowedOrigins != "https://dashboard.example.test, https://admin.example.test" || cfg.Port != "9090" {
+	if cfg.APIKey != "test-api-key" || cfg.DataFile != "/tmp/config.json" || cfg.ListenAddr != "0.0.0.0" || cfg.PublicAPIURL != "https://api.example.test" || !cfg.RequireHTTPS || cfg.CORSAllowedOrigins != "https://dashboard.example.test, https://admin.example.test" || cfg.TrustedProxyCIDRs != "192.0.2.0/24,2001:db8::/32" || cfg.Port != "9090" {
 		t.Fatalf("Load() = %#v, unexpected configuration", cfg)
 	}
 }
@@ -124,6 +125,37 @@ func TestLoadRejectsInvalidCORSOrigins(t *testing.T) {
 				t.Fatalf("Load() with CORS origins %q succeeded, want validation error", value)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsInvalidTrustedProxyCIDRs(t *testing.T) {
+	t.Setenv("PEERIMETER_API_KEY", "test-api-key")
+	t.Setenv("PEERIMETER_TRUSTED_PROXY_CIDRS", "not-a-cidr")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted invalid trusted proxy CIDR")
+	}
+}
+
+func TestLoadDashboardURL(t *testing.T) {
+	t.Setenv("PEERIMETER_API_KEY", "test-api-key")
+	t.Setenv("PEERIMETER_DASHBOARD_URL", "https://Dashboard.example.test:443/")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DashboardURL != "https://dashboard.example.test" {
+		t.Fatalf("DashboardURL = %q", cfg.DashboardURL)
+	}
+
+	for _, value := range []string{"http://dashboard.example.test", "https://dashboard.example.test/path", "https://user:pass@dashboard.example.test"} {
+		t.Setenv("PEERIMETER_DASHBOARD_URL", value)
+		if _, err := Load(); err == nil {
+			t.Errorf("Load() accepted unsafe dashboard URL %q", value)
+		}
+	}
+	t.Setenv("PEERIMETER_DASHBOARD_URL", "http://127.0.0.1:5173")
+	if cfg, err := Load(); err != nil || cfg.DashboardURL != "http://127.0.0.1:5173" {
+		t.Fatalf("Load() local dashboard = %#v, %v", cfg, err)
 	}
 }
 

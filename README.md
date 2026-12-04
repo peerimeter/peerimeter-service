@@ -247,7 +247,8 @@ Before switching to PostgreSQL, use an operator-managed export/import process.
 ## API
 
 All routes except health checks, `GET /api/v1/auth/config`, the API-key session
-exchange, and GitHub OAuth routes require authentication. Dashboard logins use
+exchange, GitHub OAuth routes, and the CLI authorization start/code exchange
+require authentication. Dashboard logins use
 a signed session cookie; direct API clients can continue to use
 `PEERIMETER_API_KEY`. Agent join bundles contain a network-scoped enrollment
 token. Requests and responses use JSON. Config and registration documents use
@@ -262,6 +263,8 @@ token. Requests and responses use JSON. Config and registration documents use
 | `GET` | `/api/v1/auth/session` | Return the username and authentication method for the signed dashboard session. |
 | `GET` | `/auth/github/login` | Start GitHub OAuth login when configured. |
 | `GET` | `/auth/github/callback` | Complete OAuth login after checking membership in the configured GitHub team. |
+| `POST` | `/api/v1/cli/authorization` | Start a short-lived PKCE authorization request with an exact loopback callback. |
+| `POST` | `/api/v1/cli/token` | Exchange a one-time authorization code and verifier for a network-scoped CLI credential. |
 | `POST` | `/api/v1/auth/logout` | Clear the current signed dashboard session cookie. |
 | `GET` | `/api/v1/version` | Return the running service release version. |
 | `GET` | `/api/v1/networks` | List managed network metadata. |
@@ -274,6 +277,31 @@ token. Requests and responses use JSON. Config and registration documents use
 | `PUT` | `/api/v1/networks/{networkID}/nodes/{nodeID}/registration` | Register a node and allocate its tunnel address. Agent registrations may include an immutable `revocation_key`. |
 | `DELETE` | `/api/v1/networks/{networkID}/nodes/{nodeID}/registration` | Unregister this node using its registered self-unregistration signing key and network token. |
 | `GET` | `/api/v1/join-bundle?network_id={networkID}` | Create a Base64URL-encoded agent join bundle. |
+| `GET` | `/api/v1/cli/authorization/{requestID}` | Read a pending CLI consent request (dashboard session or management API key). |
+| `POST` | `/api/v1/cli/authorization/{requestID}/approve` | Approve a named CLI credential for selected existing networks and return its loopback callback URL. |
+| `POST` | `/api/v1/cli/authorization/{requestID}/deny` | Deny a CLI authorization and return its loopback callback URL. |
+| `GET` | `/api/v1/cli/credentials` | List credential metadata across all owners (dashboard administrators or management API key). |
+| `DELETE` | `/api/v1/cli/credentials/{credentialID}` | Revoke any CLI credential (dashboard administrators or management API key). |
+
+Browser enrollment uses a five-minute authorization request, an exact loopback
+redirect, PKCE, and a one-minute authorization code that PostgreSQL consumes
+atomically. The returned `pmcli_` bearer is stored only as a hash by the
+service, is accepted only for its approved network IDs, and is shown only once
+to the waiting CLI. Credential management is global to signed-in dashboard
+administrators and the management API key, so an administrator can manage a
+device credential issued to another user. CLI authorization requires the PostgreSQL
+storage backend; file storage returns `503` for these endpoints because it does
+not provide durable, atomic one-time redemption. The current dashboard auth
+model grants administrators access to every configured network; consent lets
+them narrow a CLI credential to selected networks, but does not implement
+per-user roles. Revocation blocks future API requests but does not stop an
+existing WireGuard tunnel or delete its node registrations. An agent may
+continue using its cached configuration while offline and after a sync is
+rejected. To remove access fully, an administrator must delete the network's
+peer registrations and the operator must stop/leave the network on the agent.
+CLI credentials have no automatic expiry and remain valid until explicitly
+revoked; a change to GitHub team membership does not automatically revoke an
+already issued device credential. Dashboard administrators can revoke it.
 
 `PUT` config requests accept any JSON object with `"version": 1`; the service
 stores and returns that document. Creating a network requires a canonical
@@ -442,6 +470,7 @@ PEERIMETER_TEST_DATABASE_URL='postgresql://user:password@host:5432/test?sslmode=
 | `PEERIMETER_GITHUB_ORG` | Empty | GitHub organization containing the allowed team, for example `peerimeter`. |
 | `PEERIMETER_GITHUB_TEAM` | Empty | Allowed team slug, for example `home`. Team membership is checked on each OAuth login. |
 | `PEERIMETER_GITHUB_DASHBOARD_URL` | Empty | Dashboard URL to open after successful login. |
+| `PEERIMETER_DASHBOARD_URL` | GitHub dashboard URL, otherwise public API URL | Dashboard origin used by browser-based CLI consent and automatically trusted for dashboard CORS/session writes. Must be HTTPS; loopback HTTP is allowed for development. Set this when the dashboard is hosted separately without GitHub SSO. |
 | `PEERIMETER_AUTH_SESSION_SECRET` | Derived from API key | Optional shared random secret of at least 32 characters used to sign OAuth state and session cookies. Required when GitHub SSO is configured; set the same value on every service instance. |
 | `PEERIMETER_PASSWORD_LOGIN_ENABLED` | `false` with SSO; otherwise `true` | Controls API-key login in the dashboard. SSO team sessions continue to authorize management routes. |
 | `PEERIMETER_STORAGE_BACKEND` | `file` | Persistence selection: `file` or `postgres`. |
@@ -458,7 +487,8 @@ PEERIMETER_TEST_DATABASE_URL='postgresql://user:password@host:5432/test?sslmode=
 | `PORT` | `8080` | HTTP port. |
 | `PEERIMETER_PUBLIC_API_URL` | Empty | Public API URL included in join bundles; required for bundle creation. |
 | `PEERIMETER_REQUIRE_HTTPS` | `true` | Require HTTPS for the public URL in join bundles. Disable only for local or trusted private use. |
-| `PEERIMETER_CORS_ALLOWED_ORIGINS` | Empty | Optional comma-separated exact HTTP(S) origins. Wildcards and paths are rejected. |
+| `PEERIMETER_CORS_ALLOWED_ORIGINS` | Empty | Optional comma-separated additional exact HTTP(S) origins. The configured dashboard origin is trusted automatically. Wildcards and paths are rejected. |
+| `PEERIMETER_TRUSTED_PROXY_CIDRS` | Empty | Comma-separated trusted proxy CIDRs. Configure the direct reverse proxy addresses when deploying behind a proxy; otherwise all clients share the proxy's CLI enrollment rate-limit bucket. `X-Forwarded-For` affects rate limits only when the direct peer matches one of these CIDRs. Configure only proxies that overwrite or safely append this header. |
 
 Use a trusted reverse proxy for TLS before exposing the service beyond a
 trusted local development environment. The service uses one shared static
