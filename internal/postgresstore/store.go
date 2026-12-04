@@ -612,7 +612,15 @@ func (s *Store) PutNode(ctx context.Context, networkID, nodeID string, value jso
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return configstore.ErrInvalidID
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"config"})}).Create(&nodeRow{NetworkID: networkID, NodeID: nodeID, Config: datatypes.JSON(value)}).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "network_id"}, {Name: "node_id"}}, DoUpdates: clause.AssignmentColumns([]string{"config"})}).Create(&nodeRow{NetworkID: networkID, NodeID: nodeID, Config: datatypes.JSON(value)}).Error
+	})
 }
 
 // PatchNode atomically validates and updates a registered node's tunnel_address and/or config settings.
