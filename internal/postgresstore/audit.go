@@ -3,6 +3,7 @@ package postgresstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
@@ -40,12 +41,18 @@ func lockEndpointAuditPruning(tx *gorm.DB) error {
 }
 
 func trimEndpointAudit(tx *gorm.DB, maxRows int) error {
+	if maxRows < 1 {
+		return errors.New("endpoint audit max rows must be greater than zero")
+	}
 	return tx.Exec(`
 		DELETE FROM endpoint_audit
-		WHERE id NOT IN (
-			SELECT id FROM endpoint_audit ORDER BY id DESC LIMIT ?
+		WHERE id < (
+			SELECT id
+			FROM endpoint_audit
+			ORDER BY id DESC
+			OFFSET ? LIMIT 1
 		)
-	`, maxRows).Error
+	`, maxRows-1).Error
 }
 
 func (s *Store) PreviouslyVerified(ctx context.Context, network, node string, since time.Time) ([]endpointaudit.Event, error) {
