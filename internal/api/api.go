@@ -42,19 +42,20 @@ type ConfigStore interface {
 }
 
 type API struct {
-	key               string
-	publicURL         string
-	dashboardURL      string
-	requireHTTPS      bool
-	store             ConfigStore
-	logger            *slog.Logger
-	allowedOrigins    map[string]bool
-	auth              *GitHubAuth
-	passwordLogin     bool
-	sessionSecret     string
-	cliExchangeMu     sync.Mutex
-	cliExchangeIPs    map[string]cliExchangeWindow
-	trustedProxyCIDRs []netip.Prefix
+	key                  string
+	publicURL            string
+	dashboardURL         string
+	requireHTTPS         bool
+	store                ConfigStore
+	logger               *slog.Logger
+	allowedOrigins       map[string]bool
+	auth                 *GitHubAuth
+	passwordLogin        bool
+	sessionSecret        string
+	cliExchangeMu        sync.Mutex
+	cliExchangeIPs       map[string]cliExchangeWindow
+	cliCredentialAuthIPs map[string]cliExchangeWindow
+	trustedProxyCIDRs    []netip.Prefix
 }
 
 // CLIAuthStore persists one-time CLI authorizations and revocable credentials.
@@ -109,12 +110,7 @@ func NewWithAuth(options Options) http.Handler {
 	if dashboardURL == "" {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow)}
-	for _, cidr := range options.TrustedProxyCIDRs {
-		if network, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err == nil {
-			a.trustedProxyCIDRs = append(a.trustedProxyCIDRs, network.Masked())
-		}
-	}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {
@@ -173,6 +169,26 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Delete("/api/v1/networks/{networkID}/nodes/{nodeID}", a.deleteNode)
 	})
 	return r
+}
+
+func parseTrustedProxyCIDRs(rawCIDRs []string) []netip.Prefix {
+	trusted := make([]netip.Prefix, 0, len(rawCIDRs))
+	for _, raw := range rawCIDRs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || isIPv4MappedProxyPrefix(prefix) {
+			continue
+		}
+		trusted = append(trusted, prefix.Masked())
+	}
+	return trusted
+}
+
+func isIPv4MappedProxyPrefix(prefix netip.Prefix) bool {
+	if prefix.Addr().Is4In6() {
+		return true
+	}
+	mappedStart := netip.MustParseAddr("::ffff:0:0")
+	return prefix.Bits() < 96 && prefix.Contains(mappedStart)
 }
 
 func (a *API) getAuthConfig(w http.ResponseWriter, _ *http.Request) {

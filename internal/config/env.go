@@ -135,11 +135,23 @@ func Load() (Config, error) {
 		if cidr == "" {
 			continue
 		}
-		if _, err := netip.ParsePrefix(cidr); err != nil {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
 			return Config{}, fmt.Errorf("PEERIMETER_TRUSTED_PROXY_CIDRS contains an invalid CIDR: %w", err)
+		}
+		if isIPv4MappedPrefix(prefix) {
+			return Config{}, errors.New("PEERIMETER_TRUSTED_PROXY_CIDRS must not use IPv4-mapped IPv6 prefixes")
 		}
 	}
 	return cfg, nil
+}
+
+func isIPv4MappedPrefix(prefix netip.Prefix) bool {
+	if prefix.Addr().Is4In6() {
+		return true
+	}
+	mappedStart := netip.MustParseAddr("::ffff:0:0")
+	return prefix.Bits() < 96 && prefix.Contains(mappedStart)
 }
 
 var githubSlug = regexp.MustCompile(`^[A-Za-z0-9-]+$`)

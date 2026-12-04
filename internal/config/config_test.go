@@ -130,9 +130,13 @@ func TestLoadRejectsInvalidCORSOrigins(t *testing.T) {
 
 func TestLoadRejectsInvalidTrustedProxyCIDRs(t *testing.T) {
 	t.Setenv("PEERIMETER_API_KEY", "test-api-key")
-	t.Setenv("PEERIMETER_TRUSTED_PROXY_CIDRS", "not-a-cidr")
-	if _, err := Load(); err == nil {
-		t.Fatal("Load() accepted invalid trusted proxy CIDR")
+	for _, value := range []string{"not-a-cidr", "::ffff:192.0.2.0/120", "::/80"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("PEERIMETER_TRUSTED_PROXY_CIDRS", value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() accepted invalid trusted proxy CIDR %q", value)
+			}
+		})
 	}
 }
 

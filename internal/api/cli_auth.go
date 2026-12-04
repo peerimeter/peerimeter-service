@@ -26,6 +26,7 @@ const (
 	cliCredentialPrefix       = "pmcli_"
 	cliExchangeWindowLength   = time.Minute
 	cliExchangeAttemptLimit   = 12
+	cliCredentialLookupLimit  = 600 // Allow multi-network bursts while bounding unauthenticated database lookups.
 	cliExchangeMaxIPEntries   = 4096
 	cliExchangeOverflowKey    = "__cli_auth_rate_limit_overflow__"
 	cliCredentialNetworkLimit = 64
@@ -299,32 +300,40 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) allowCLIAuthAttempt(remoteAddr string, now time.Time) bool {
+	return a.allowCLIAttempt(a.cliExchangeIPs, remoteAddr, now, cliExchangeAttemptLimit)
+}
+
+func (a *API) allowCLICredentialLookup(remoteAddr string, now time.Time) bool {
+	return a.allowCLIAttempt(a.cliCredentialAuthIPs, remoteAddr, now, cliCredentialLookupLimit)
+}
+
+func (a *API) allowCLIAttempt(windows map[string]cliExchangeWindow, remoteAddr string, now time.Time, limit int) bool {
 	remoteAddr = rateLimitAddress(remoteAddr)
 	a.cliExchangeMu.Lock()
 	defer a.cliExchangeMu.Unlock()
-	window, ok := a.cliExchangeIPs[remoteAddr]
+	window, ok := windows[remoteAddr]
 	if !ok {
-		if len(a.cliExchangeIPs) >= cliExchangeMaxIPEntries-1 {
-			for address, entry := range a.cliExchangeIPs {
+		if len(windows) >= cliExchangeMaxIPEntries-1 {
+			for address, entry := range windows {
 				if now.Sub(entry.startedAt) >= cliExchangeWindowLength {
-					delete(a.cliExchangeIPs, address)
+					delete(windows, address)
 				}
 			}
-			if len(a.cliExchangeIPs) >= cliExchangeMaxIPEntries-1 {
+			if len(windows) >= cliExchangeMaxIPEntries-1 {
 				remoteAddr = cliExchangeOverflowKey
-				window, ok = a.cliExchangeIPs[remoteAddr]
+				window, ok = windows[remoteAddr]
 			}
 		}
 	}
 	if !ok || now.Sub(window.startedAt) >= cliExchangeWindowLength {
 		window = cliExchangeWindow{startedAt: now}
 	}
-	if window.attempts >= cliExchangeAttemptLimit {
-		a.cliExchangeIPs[remoteAddr] = window
+	if window.attempts >= limit {
+		windows[remoteAddr] = window
 		return false
 	}
 	window.attempts++
-	a.cliExchangeIPs[remoteAddr] = window
+	windows[remoteAddr] = window
 	return true
 }
 

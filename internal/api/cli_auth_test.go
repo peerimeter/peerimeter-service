@@ -163,6 +163,24 @@ func TestCLICredentialCannotAccessUnscopedRoutes(t *testing.T) {
 	}
 }
 
+func TestInvalidCLICredentialsAreRateLimitedBeforeStoreLookup(t *testing.T) {
+	store := &cliAuthAPIStore{}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for attempt := 0; attempt < cliCredentialLookupLimit+10; attempt++ {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+		request.RemoteAddr = "198.51.100.20:12345"
+		request.Header.Set("Authorization", "Bearer pmcli_invalid")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid credential request %d status = %d, want unauthorized", attempt+1, response.Code)
+		}
+	}
+	if store.credentialAuthLookups != cliCredentialLookupLimit {
+		t.Fatalf("credential store lookups = %d, want rate limit %d", store.credentialAuthLookups, cliCredentialLookupLimit)
+	}
+}
+
 func TestManagementAdminsCanListAndRevokeAnyCLICredential(t *testing.T) {
 	credential := cliauth.Credential{ID: "credential-other-user", Username: "removed-team-member", Name: "Workstation", NetworkIDs: []string{"network-a"}, CreatedAt: time.Now()}
 	for _, test := range []struct {
@@ -241,6 +259,18 @@ func TestCLIClientAddressTrustsForwardedForOnlyFromConfiguredProxy(t *testing.T)
 	request.RemoteAddr = "203.0.113.5:443"
 	if got := api.clientAddress(request); got != "203.0.113.5" {
 		t.Fatalf("untrusted proxy client address = %q", got)
+	}
+}
+
+func TestIPv4MappedTrustedProxyPrefixIsIgnored(t *testing.T) {
+	for _, cidr := range []string{"::ffff:192.0.2.0/120", "::/80"} {
+		api := &API{trustedProxyCIDRs: parseTrustedProxyCIDRs([]string{cidr})}
+		if api.isTrustedProxy(netip.MustParseAddr("192.0.2.10")) {
+			t.Errorf("prefix %q unexpectedly trusted an IPv4 proxy address", cidr)
+		}
+		if len(api.trustedProxyCIDRs) != 0 {
+			t.Errorf("prefix %q retained trusted proxy ranges %v, want none", cidr, api.trustedProxyCIDRs)
+		}
 	}
 }
 
@@ -324,12 +354,13 @@ func serveJSON(t *testing.T, handler http.Handler, request *http.Request, status
 
 type cliAuthAPIStore struct {
 	ConfigStore
-	request            cliauth.Request
-	credential         cliauth.Credential
-	tokenHash          string
-	credentials        []cliauth.Credential
-	lastListedUsername string
-	revokedUsername    string
+	request               cliauth.Request
+	credential            cliauth.Credential
+	tokenHash             string
+	credentials           []cliauth.Credential
+	lastListedUsername    string
+	revokedUsername       string
+	credentialAuthLookups int
 }
 
 func (s *cliAuthAPIStore) ListNetworks(context.Context) (map[string]json.RawMessage, error) {
@@ -397,6 +428,7 @@ func (s *cliAuthAPIStore) RevokeCLICredential(_ context.Context, id, username st
 }
 
 func (s *cliAuthAPIStore) AuthenticateCLICredential(_ context.Context, tokenHash, networkID string, _ time.Time) (bool, error) {
+	s.credentialAuthLookups++
 	return tokenHash == s.tokenHash && containsNetwork(s.credential.NetworkIDs, networkID), nil
 }
 
