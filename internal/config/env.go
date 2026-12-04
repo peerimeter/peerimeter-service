@@ -54,6 +54,8 @@ type Config struct {
 	DatabaseCACert              string `env:"PEERIMETER_DATABASE_CA_CERT"`
 	DatabaseAllowSSLModeRequire bool   `env:"PEERIMETER_DATABASE_ALLOW_SSLMODE_REQUIRE" envDefault:"false"`
 	AutoMigrate                 bool   `env:"PEERIMETER_AUTO_MIGRATE" envDefault:"true"`
+	EndpointAuditCleanupEnabled bool   `env:"PEERIMETER_ENDPOINT_AUDIT_CLEANUP_ENABLED" envDefault:"true"`
+	EndpointAuditMaxRows        int    `env:"PEERIMETER_ENDPOINT_AUDIT_MAX_ROWS" envDefault:"500000"`
 	DataFile                    string `env:"PEERIMETER_DATA_FILE" envDefault:"/var/lib/peerimeter/config.json"`
 	ListenAddr                  string `env:"PEERIMETER_LISTEN_ADDR" envDefault:"127.0.0.1"`
 	PublicAPIURL                string `env:"PEERIMETER_PUBLIC_API_URL"`
@@ -76,6 +78,9 @@ func Load() (Config, error) {
 	}
 	if cfg.StorageBackend == "postgres" && strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return Config{}, fmt.Errorf("PEERIMETER_DATABASE_URL must be set when PEERIMETER_STORAGE_BACKEND=postgres")
+	}
+	if cfg.EndpointAuditMaxRows < 1 {
+		return Config{}, errors.New("PEERIMETER_ENDPOINT_AUDIT_MAX_ROWS must be greater than zero")
 	}
 	if cfg.StorageBackend != "postgres" && (cfg.DatabaseCACert != "" || cfg.DatabaseAllowSSLModeRequire) {
 		return Config{}, fmt.Errorf("PEERIMETER_DATABASE_CA_CERT and PEERIMETER_DATABASE_ALLOW_SSLMODE_REQUIRE require PEERIMETER_STORAGE_BACKEND=postgres")
