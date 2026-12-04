@@ -3,14 +3,35 @@ package postgresstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
+
+func TestCLICredentialLockKey(t *testing.T) {
+	first, err := cliCredentialLockKey("ab", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := cliCredentialLockKey("ab", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := cliCredentialLockKey("a", "bc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != same || first == other || strings.ContainsRune(first, '\x00') {
+		t.Fatalf("lock key encoding is not stable and unambiguous: first=%q same=%q other=%q", first, same, other)
+	}
+}
 
 func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
 	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
@@ -100,5 +121,102 @@ func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
 	}
 	if _, err := store.ListNodeNames(ctx, "missing-network"); err != configstore.ErrNotFound {
 		t.Fatalf("missing network error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPostgresCLIAuthCodeIsOneTimeAndCredentialsRotateByDevice(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	for _, table := range []string{"cli_authorizations", "cli_credentials"} {
+		var rowSecurity bool
+		if err := store.db.Raw("SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = to_regclass(?)", "public."+table).Scan(&rowSecurity).Error; err != nil {
+			t.Fatalf("read %s row-level security: %v", table, err)
+		}
+		if !rowSecurity {
+			t.Fatalf("row-level security is disabled for %s", table)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deviceID := fmt.Sprintf("device-%d", now.UnixNano())
+	t.Cleanup(func() {
+		store.db.Exec("DELETE FROM cli_credentials WHERE username = ? AND device_id = ?", "operator", deviceID)
+	})
+	request := cliauth.Request{
+		ID: fmt.Sprintf("request-%d", now.UnixNano()), DeviceID: deviceID,
+		CallbackURI: "http://127.0.0.1:41231/callback", State: "state", CodeChallenge: "challenge",
+		DeviceName: "Integration CLI", Status: "pending", ExpiresAt: now.Add(time.Minute),
+	}
+	if err := store.CreateCLIAuthorization(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM cli_authorizations WHERE id = ?", request.ID) })
+	pending := request
+	pending.ID += "-second-pending"
+	if err := store.CreateCLIAuthorization(ctx, pending); err != nil {
+		t.Fatalf("create second pending authorization: %v", err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM cli_authorizations WHERE id = ?", pending.ID) })
+	if err := store.ApproveCLIAuthorization(ctx, request.ID, "operator", "First name", []string{"network-a"}, "code-hash-one", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.ExchangeCLIAuthCode(ctx, "code-hash-one", "challenge", request.CallbackURI, "credential-one", "token-hash-one", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ExchangeCLIAuthCode(ctx, "code-hash-one", "challenge", request.CallbackURI, "credential-replay", "token-hash-replay", now); !errors.Is(err, cliauth.ErrNotFound) {
+		t.Fatalf("replayed authorization code error = %v", err)
+	}
+
+	rotation := request
+	rotation.ID = fmt.Sprintf("request-%d", now.UnixNano()+1)
+	rotation.DeviceName = "Renamed CLI"
+	rotation.Status = "pending"
+	if err := store.CreateCLIAuthorization(ctx, rotation); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM cli_authorizations WHERE id = ?", rotation.ID) })
+	if err := store.ApproveCLIAuthorization(ctx, rotation.ID, "operator", rotation.DeviceName, []string{"network-b"}, "code-hash-two", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.ExchangeCLIAuthCode(ctx, "code-hash-two", "challenge", rotation.CallbackURI, "credential-two", "token-hash-two", now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != first.ID || second.Name != "Renamed CLI" || len(second.NetworkIDs) != 1 || second.NetworkIDs[0] != "network-b" {
+		t.Fatalf("rotated credential = %#v; want stable ID and updated scope", second)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-one", "network-a", now); err != nil || valid {
+		t.Fatalf("old credential remained active after rotation: valid=%t err=%v", valid, err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-a", now); err != nil || valid {
+		t.Fatalf("rotated credential exceeded its scope: valid=%t err=%v", valid, err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-b", now); err != nil || !valid {
+		t.Fatalf("rotated credential failed for approved network: valid=%t err=%v", valid, err)
+	}
+	var used cliCredentialRow
+	if err := store.db.First(&used, "token_hash = ?", "token-hash-two").Error; err != nil || used.LastUsedAt == nil {
+		t.Fatalf("read initial CLI credential use: row=%#v err=%v", used, err)
+	}
+	initialLastUsed := *used.LastUsedAt
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-b", now.Add(30*time.Second)); err != nil || !valid {
+		t.Fatalf("authenticate within last-used window: valid=%t err=%v", valid, err)
+	}
+	if err := store.db.First(&used, "token_hash = ?", "token-hash-two").Error; err != nil || used.LastUsedAt == nil || !used.LastUsedAt.Equal(initialLastUsed) {
+		t.Fatalf("last-used timestamp changed within one minute: got=%v want=%v err=%v", used.LastUsedAt, initialLastUsed, err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-b", now.Add(time.Minute+time.Second)); err != nil || !valid {
+		t.Fatalf("authenticate after last-used window: valid=%t err=%v", valid, err)
+	}
+	if err := store.db.First(&used, "token_hash = ?", "token-hash-two").Error; err != nil || used.LastUsedAt == nil || !used.LastUsedAt.Equal(now.Add(time.Minute+time.Second)) {
+		t.Fatalf("last-used timestamp did not refresh after one minute: got=%v err=%v", used.LastUsedAt, err)
 	}
 }

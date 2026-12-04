@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -48,6 +49,7 @@ type Config struct {
 	GitHubOrganization          string `env:"PEERIMETER_GITHUB_ORG"`
 	GitHubTeam                  string `env:"PEERIMETER_GITHUB_TEAM"`
 	GitHubDashboardURL          string `env:"PEERIMETER_GITHUB_DASHBOARD_URL"`
+	DashboardURL                string `env:"PEERIMETER_DASHBOARD_URL"`
 	AuthSessionSecret           string `env:"PEERIMETER_AUTH_SESSION_SECRET"`
 	StorageBackend              string `env:"PEERIMETER_STORAGE_BACKEND" envDefault:"file"`
 	DatabaseURL                 string `env:"PEERIMETER_DATABASE_URL"`
@@ -61,6 +63,7 @@ type Config struct {
 	PublicAPIURL                string `env:"PEERIMETER_PUBLIC_API_URL"`
 	RequireHTTPS                bool   `env:"PEERIMETER_REQUIRE_HTTPS" envDefault:"true"`
 	CORSAllowedOrigins          string `env:"PEERIMETER_CORS_ALLOWED_ORIGINS"`
+	TrustedProxyCIDRs           string `env:"PEERIMETER_TRUSTED_PROXY_CIDRS"`
 	Port                        string `env:"PORT" envDefault:"8080"`
 }
 
@@ -107,6 +110,14 @@ func Load() (Config, error) {
 	if cfg.AuthSessionSecret != "" && len(cfg.AuthSessionSecret) < 32 {
 		return Config{}, fmt.Errorf("PEERIMETER_AUTH_SESSION_SECRET must contain at least 32 characters")
 	}
+	if cfg.DashboardURL != "" {
+		dashboardURL, err := origin.Normalize(cfg.DashboardURL)
+		parsed, parseErr := url.Parse(dashboardURL)
+		if err != nil || parseErr != nil || (parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackDashboardHost(parsed.Hostname()))) {
+			return Config{}, errors.New("PEERIMETER_DASHBOARD_URL must be an HTTPS origin (HTTP is allowed only on loopback)")
+		}
+		cfg.DashboardURL = dashboardURL
+	}
 	if cfg.PasswordLogin != "" && cfg.PasswordLogin != "true" && cfg.PasswordLogin != "false" {
 		return Config{}, fmt.Errorf("PEERIMETER_PASSWORD_LOGIN_ENABLED must be true or false")
 	}
@@ -119,10 +130,27 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("PEERIMETER_CORS_ALLOWED_ORIGINS contains an invalid origin: %w", err)
 		}
 	}
+	for _, raw := range strings.Split(cfg.TrustedProxyCIDRs, ",") {
+		cidr := strings.TrimSpace(raw)
+		if cidr == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return Config{}, fmt.Errorf("PEERIMETER_TRUSTED_PROXY_CIDRS contains an invalid CIDR: %w", err)
+		}
+	}
 	return cfg, nil
 }
 
 var githubSlug = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+func isLoopbackDashboardHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.IsLoopback()
+}
 
 func (cfg Config) GitHubSSOEnabled() bool {
 	return cfg.GitHubClientID != "" || cfg.GitHubClientSecret != "" || cfg.GitHubOrganization != "" || cfg.GitHubTeam != ""

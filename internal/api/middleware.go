@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -86,7 +87,18 @@ func (a *API) validBearerTokenRequest(r *http.Request) bool {
 	masterOK := a.passwordLogin && constantTimeEqual(provided, a.key)
 	networkID := requestNetworkID(r)
 	networkOK := networkID != "" && constantTimeEqual(provided, networkToken(a.key, networkID))
-	return masterOK || networkOK
+	if masterOK || networkOK {
+		return true
+	}
+	if networkID == "" || !strings.HasPrefix(provided, cliCredentialPrefix) {
+		return false
+	}
+	store, ok := a.store.(CLIAuthStore)
+	if !ok {
+		return false
+	}
+	valid, err := store.AuthenticateCLICredential(r.Context(), hashCLISecret(provided), networkID, time.Now())
+	return err == nil && valid
 }
 
 func (a *API) authenticateManagement(next http.Handler) http.Handler {

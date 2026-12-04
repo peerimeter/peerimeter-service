@@ -324,7 +324,9 @@ func TestOAuthStateIsBoundToStartingBrowser(t *testing.T) {
 	auth := NewGitHubAuth(githubConfig)
 	handler := NewWithAuth(Options{Key: "test-static-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RequireHTTPS: true, Auth: AuthOptions{GitHub: githubConfig, GitHubAuth: auth}})
 	login := httptest.NewRecorder()
-	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/github/login", nil))
+	requestID := strings.Repeat("r", 43)
+	returnTo := "/?cli_request=" + requestID
+	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/github/login?return_to="+url.QueryEscape(returnTo), nil))
 	if login.Code != http.StatusFound {
 		t.Fatalf("login status = %d", login.Code)
 	}
@@ -334,6 +336,10 @@ func TestOAuthStateIsBoundToStartingBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	state = parsedLocation.Query().Get("state")
+	var stateClaims oauthStateClaims
+	if err := verifyPayload("session-secret", "peerimeter-github-state-v1", state, &stateClaims); err != nil || stateClaims.ReturnTo != returnTo {
+		t.Fatalf("GitHub OAuth state return path = %q, err=%v", stateClaims.ReturnTo, err)
+	}
 	stateCookie := login.Result().Cookies()[0]
 	if state == "" || stateCookie.Name != oauthStateCookieName {
 		t.Fatalf("OAuth state or browser cookie missing: state=%q cookie=%v", state, stateCookie)

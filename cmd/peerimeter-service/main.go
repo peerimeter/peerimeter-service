@@ -77,9 +77,11 @@ func newAPIHandler(cfg config.Config, logger *slog.Logger, store api.ConfigStore
 		Logger:             logger,
 		RequireHTTPS:       cfg.RequireHTTPS,
 		CORSAllowedOrigins: strings.Split(cfg.CORSAllowedOrigins, ","),
+		TrustedProxyCIDRs:  strings.Split(cfg.TrustedProxyCIDRs, ","),
 		Auth: api.AuthOptions{
 			PasswordLogin: cfg.IsPasswordLoginEnabled(),
 			SessionSecret: cfg.AuthSessionSecret,
+			DashboardURL:  cfg.DashboardURL,
 			GitHub: api.GitHubConfig{
 				ClientID: cfg.GitHubClientID, ClientSecret: cfg.GitHubClientSecret,
 				Organization: cfg.GitHubOrganization, Team: cfg.GitHubTeam,

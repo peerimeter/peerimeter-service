@@ -1,0 +1,239 @@
+package postgresstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/peerimeter/peerimeter-service/internal/cliauth"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type cliAuthorizationRow struct {
+	ID            string `gorm:"primaryKey"`
+	DeviceID      string
+	CallbackURI   string
+	State         string
+	CodeChallenge string
+	Status        string
+	ExpiresAt     time.Time
+	ApprovedUser  string
+	DeviceName    string
+	NetworkIDs    datatypes.JSON
+	CodeHash      string
+	CodeExpiresAt *time.Time
+	ConsumedAt    *time.Time
+}
+
+func (cliAuthorizationRow) TableName() string { return "cli_authorizations" }
+
+type cliCredentialRow struct {
+	ID         string `gorm:"primaryKey"`
+	DeviceID   string
+	TokenHash  string
+	Username   string
+	DeviceName string
+	NetworkIDs datatypes.JSON
+	CreatedAt  time.Time
+	LastUsedAt *time.Time
+	RevokedAt  *time.Time
+}
+
+func (cliCredentialRow) TableName() string { return "cli_credentials" }
+
+func (s *Store) CreateCLIAuthorization(ctx context.Context, request cliauth.Request) error {
+	if err := s.db.WithContext(ctx).Where("expires_at < ?", time.Now().Add(-24*time.Hour)).Delete(&cliAuthorizationRow{}).Error; err != nil {
+		return err
+	}
+	return s.db.WithContext(ctx).Omit("CodeHash").Create(&cliAuthorizationRow{
+		ID: request.ID, DeviceID: request.DeviceID, CallbackURI: request.CallbackURI, State: request.State,
+		CodeChallenge: request.CodeChallenge, Status: request.Status, ExpiresAt: request.ExpiresAt,
+		DeviceName: request.DeviceName,
+	}).Error
+}
+
+func (s *Store) GetCLIAuthorization(ctx context.Context, id string) (cliauth.Request, error) {
+	var row cliAuthorizationRow
+	if err := s.db.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return cliauth.Request{}, cliauth.ErrNotFound
+		}
+		return cliauth.Request{}, err
+	}
+	var networkIDs []string
+	if len(row.NetworkIDs) > 0 {
+		if err := json.Unmarshal(row.NetworkIDs, &networkIDs); err != nil {
+			return cliauth.Request{}, err
+		}
+	}
+	request := cliauth.Request{
+		ID: row.ID, DeviceID: row.DeviceID, CallbackURI: row.CallbackURI, State: row.State, CodeChallenge: row.CodeChallenge,
+		DeviceName: row.DeviceName, Status: row.Status, ExpiresAt: row.ExpiresAt,
+		Username: row.ApprovedUser, NetworkIDs: networkIDs, CodeHash: row.CodeHash,
+	}
+	if row.CodeExpiresAt != nil {
+		request.CodeExpiresAt = *row.CodeExpiresAt
+	}
+	return request, nil
+}
+
+func (s *Store) ApproveCLIAuthorization(ctx context.Context, id, username, deviceName string, networkIDs []string, codeHash string, codeExpiresAt time.Time) error {
+	encoded, err := json.Marshal(networkIDs)
+	if err != nil {
+		return err
+	}
+	result := s.db.WithContext(ctx).Model(&cliAuthorizationRow{}).
+		Where("id = ? AND status = 'pending' AND expires_at > ?", id, time.Now()).
+		Updates(map[string]any{"status": "approved", "approved_user": username, "device_name": deviceName, "network_ids": datatypes.JSON(encoded), "code_hash": codeHash, "code_expires_at": codeExpiresAt})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return cliauth.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DenyCLIAuthorization(ctx context.Context, id string, now time.Time) error {
+	result := s.db.WithContext(ctx).Model(&cliAuthorizationRow{}).
+		Where("id = ? AND status = 'pending' AND expires_at > ?", id, now).
+		Update("status", "denied")
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return cliauth.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, callbackURI, credentialID, tokenHash string, now time.Time) (cliauth.Credential, error) {
+	var credential cliauth.Credential
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var authorization cliAuthorizationRow
+		if err := tx.Where("code_hash = ? AND code_challenge = ? AND callback_uri = ? AND status = 'approved' AND code_expires_at > ? AND consumed_at IS NULL", codeHash, challenge, callbackURI, now).First(&authorization).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return cliauth.ErrNotFound
+			}
+			return err
+		}
+		consumed := tx.Model(&cliAuthorizationRow{}).
+			Where("id = ? AND consumed_at IS NULL AND code_expires_at > ?", authorization.ID, now).
+			Update("consumed_at", now)
+		if consumed.Error != nil {
+			return consumed.Error
+		}
+		if consumed.RowsAffected != 1 {
+			return cliauth.ErrNotFound
+		}
+		var networkIDs []string
+		if err := json.Unmarshal(authorization.NetworkIDs, &networkIDs); err != nil || len(networkIDs) == 0 {
+			return errors.New("approved CLI authorization has invalid network scope")
+		}
+		encoded, err := json.Marshal(networkIDs)
+		if err != nil {
+			return err
+		}
+		lockKey, err := cliCredentialLockKey(authorization.ApprovedUser, authorization.DeviceID)
+		if err != nil {
+			return err
+		}
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", lockKey).Error; err != nil {
+			return err
+		}
+		var row cliCredentialRow
+		lookupErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("username = ? AND device_id = ? AND revoked_at IS NULL", authorization.ApprovedUser, authorization.DeviceID).First(&row).Error
+		switch {
+		case lookupErr == nil:
+			if err := tx.Model(&row).Updates(map[string]any{
+				"token_hash": tokenHash, "device_name": authorization.DeviceName,
+				"network_ids": datatypes.JSON(encoded), "last_used_at": nil,
+			}).Error; err != nil {
+				return err
+			}
+			row.TokenHash, row.DeviceName, row.NetworkIDs, row.LastUsedAt = tokenHash, authorization.DeviceName, datatypes.JSON(encoded), nil
+		case errors.Is(lookupErr, gorm.ErrRecordNotFound):
+			row = cliCredentialRow{
+				ID: credentialID, DeviceID: authorization.DeviceID, TokenHash: tokenHash, Username: authorization.ApprovedUser,
+				DeviceName: authorization.DeviceName, NetworkIDs: datatypes.JSON(encoded), CreatedAt: now,
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+		default:
+			return lookupErr
+		}
+		credential = cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt}
+		return nil
+	})
+	return credential, err
+}
+
+func cliCredentialLockKey(username, deviceID string) (string, error) {
+	key, err := json.Marshal([]string{username, deviceID})
+	return string(key), err
+}
+
+func (s *Store) ListCLICredentials(ctx context.Context, username string) ([]cliauth.Credential, error) {
+	var rows []cliCredentialRow
+	query := s.db.WithContext(ctx).Order("created_at DESC")
+	if username != "" {
+		query = query.Where("username = ?", username)
+	}
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	result := make([]cliauth.Credential, 0, len(rows))
+	for _, row := range rows {
+		var networkIDs []string
+		if err := json.Unmarshal(row.NetworkIDs, &networkIDs); err != nil {
+			return nil, err
+		}
+		result = append(result, cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt, LastUsedAt: row.LastUsedAt, RevokedAt: row.RevokedAt})
+	}
+	return result, nil
+}
+
+func (s *Store) RevokeCLICredential(ctx context.Context, id, username string, now time.Time) error {
+	query := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("id = ? AND revoked_at IS NULL", id)
+	if username != "" {
+		query = query.Where("username = ?", username)
+	}
+	result := query.
+		Update("revoked_at", now)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return cliauth.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networkID string, now time.Time) (bool, error) {
+	scope, err := json.Marshal([]string{networkID})
+	if err != nil {
+		return false, err
+	}
+	var credential cliCredentialRow
+	err = s.db.WithContext(ctx).
+		Select("id").
+		Where("token_hash = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, string(scope)).
+		First(&credential).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("id = ? AND token_hash = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, now.Add(-time.Minute)).
+		Update("last_used_at", now).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
