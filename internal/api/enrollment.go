@@ -149,6 +149,15 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	if !validPublicEndpoint(registration.PublicEndpoint) {
 		return validationIssue{code: "invalid_public_endpoint", field: "public_endpoint"}
 	}
+	if len(registration.OS) > 32 || strings.ContainsAny(registration.OS, "\r\n\x00") {
+		return validationIssue{code: "invalid_os", field: "os"}
+	}
+	if registration.MTU != 0 && (registration.MTU < 576 || registration.MTU > 65535) {
+		return validationIssue{code: "invalid_mtu", field: "mtu"}
+	}
+	if registration.KeepAlive != nil && (*registration.KeepAlive < 0 || *registration.KeepAlive > 65535) {
+		return validationIssue{code: "invalid_keepalive", field: "keepalive"}
+	}
 	return validationIssue{}
 }
 
@@ -217,6 +226,11 @@ func allZero(value []byte) bool {
 	return true
 }
 
+type nodeIPv6Status struct {
+	PrimaryInterface bool `json:"primary_interface"`
+	Global           bool `json:"global"`
+}
+
 type nodeRegistration struct {
 	Version           int                                 `json:"version"`
 	AgentCLIVersion   string                              `json:"agent_cli_version,omitempty"`
@@ -227,6 +241,11 @@ type nodeRegistration struct {
 	LocalAddresses    []string                            `json:"local_addresses"`
 	PublicEndpoint    string                              `json:"public_endpoint,omitempty"`
 	EndpointCandidate *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
+	OS                string                              `json:"os,omitempty"`
+	MTU               int                                 `json:"mtu,omitempty"`
+	KeepAlive         *int                                `json:"keepalive,omitempty"`
+	IPv6              *nodeIPv6Status                     `json:"ipv6,omitempty"`
+	HostsFileManaged  *bool                               `json:"hosts_file_managed,omitempty"`
 }
 
 func networkToken(key, networkID string) string {

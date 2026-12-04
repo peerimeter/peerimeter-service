@@ -937,3 +937,98 @@ func TestRejectInvalidJSONAndNonHTTPSJoinURL(t *testing.T) {
 		t.Fatalf("join bundle status = %d, want 503", res.Code)
 	}
 }
+
+func TestNodeMetadataRegistrationAndPatchSettings(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example")
+	create := httptest.NewRequest(http.MethodPost, "/api/v1/networks", strings.NewReader(`{"version":1,"id":"net-meta","name":"mesh","cidr":"10.91.0.0/24"}`))
+	create.Header.Set("Authorization", "Bearer test-static-key")
+	created := httptest.NewRecorder()
+	handler.ServeHTTP(created, create)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create network = %d %s", created.Code, created.Body)
+	}
+
+	key := func(b byte) string {
+		raw := make([]byte, 32)
+		raw[0] = b
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+
+	regBody := `{"version":1,"public_key":"` + key(1) + `","listen_port":51820,"primary_interface":"wlp1s0","local_addresses":["192.168.0.10/24"],"os":"linux","mtu":1420,"keepalive":25,"ipv6":{"primary_interface":true,"global":true},"hosts_file_managed":true}`
+	regReq := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-meta/nodes/node-1/registration", strings.NewReader(regBody))
+	regReq.Header.Set("Authorization", "Bearer test-static-key")
+	regRes := httptest.NewRecorder()
+	handler.ServeHTTP(regRes, regReq)
+	if regRes.Code != http.StatusOK {
+		t.Fatalf("register node-1 = %d %s", regRes.Code, regRes.Body)
+	}
+	for _, want := range []string{`"os":"linux"`, `"mtu":1420`, `"keepalive":25`, `"primary_interface":true`, `"hosts_file_managed":true`} {
+		if !strings.Contains(regRes.Body.String(), want) {
+			t.Fatalf("registration response missing %s: %s", want, regRes.Body)
+		}
+	}
+
+	// Register node-2 to test address conflict
+	reg2Body := `{"version":1,"public_key":"` + key(2) + `","listen_port":51821,"primary_interface":"eth0","local_addresses":["192.168.0.11/24"]}`
+	reg2Req := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-meta/nodes/node-2/registration", strings.NewReader(reg2Body))
+	reg2Req.Header.Set("Authorization", "Bearer test-static-key")
+	reg2Res := httptest.NewRecorder()
+	handler.ServeHTTP(reg2Res, reg2Req)
+	if reg2Res.Code != http.StatusOK {
+		t.Fatalf("register node-2 = %d %s", reg2Res.Code, reg2Res.Body)
+	}
+
+	// Invalid MTU in registration
+	badReg := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-meta/nodes/node-1/registration", strings.NewReader(`{"version":1,"public_key":"`+key(1)+`","listen_port":51820,"primary_interface":"wlp1s0","local_addresses":["192.168.0.10/24"],"mtu":100}`))
+	badReg.Header.Set("Authorization", "Bearer test-static-key")
+	badRegRes := httptest.NewRecorder()
+	handler.ServeHTTP(badRegRes, badReg)
+	if badRegRes.Code != http.StatusBadRequest {
+		t.Fatalf("invalid mtu registration = %d, want 400", badRegRes.Code)
+	}
+
+	// Patch node-1 settings: valid tunnel_address, mtu, keepalive
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/networks/net-meta/nodes/node-1", strings.NewReader(`{"tunnel_address":"10.91.0.50","mtu":1380,"keepalive":30}`))
+	patchReq.Header.Set("Authorization", "Bearer test-static-key")
+	patchRes := httptest.NewRecorder()
+	handler.ServeHTTP(patchRes, patchReq)
+	if patchRes.Code != http.StatusOK {
+		t.Fatalf("patch node-1 = %d %s", patchRes.Code, patchRes.Body)
+	}
+
+	// Verify peers list reflects new tunnel_address
+	peersReq := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-meta/peers", nil)
+	peersReq.Header.Set("Authorization", "Bearer test-static-key")
+	peersRes := httptest.NewRecorder()
+	handler.ServeHTTP(peersRes, peersReq)
+	if peersRes.Code != http.StatusOK || !strings.Contains(peersRes.Body.String(), `"tunnel_address":"10.91.0.50"`) {
+		t.Fatalf("peers after patch = %d %s", peersRes.Code, peersRes.Body)
+	}
+
+	// Verify node config reflects mtu and keepalive
+	cfgReq := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-meta/nodes/node-1/config", nil)
+	cfgReq.Header.Set("Authorization", "Bearer test-static-key")
+	cfgRes := httptest.NewRecorder()
+	handler.ServeHTTP(cfgRes, cfgReq)
+	if cfgRes.Code != http.StatusOK || !strings.Contains(cfgRes.Body.String(), `"mtu":1380`) || !strings.Contains(cfgRes.Body.String(), `"keepalive":30`) {
+		t.Fatalf("node config after patch = %d %s", cfgRes.Code, cfgRes.Body)
+	}
+
+	// Conflict with node-2's address (10.91.0.2)
+	conflictReq := httptest.NewRequest(http.MethodPatch, "/api/v1/networks/net-meta/nodes/node-1", strings.NewReader(`{"tunnel_address":"10.91.0.2"}`))
+	conflictReq.Header.Set("Authorization", "Bearer test-static-key")
+	conflictRes := httptest.NewRecorder()
+	handler.ServeHTTP(conflictRes, conflictReq)
+	if conflictRes.Code != http.StatusConflict {
+		t.Fatalf("conflict patch = %d, want 409", conflictRes.Code)
+	}
+
+	// Broadcast address rejected
+	bcastReq := httptest.NewRequest(http.MethodPatch, "/api/v1/networks/net-meta/nodes/node-1", strings.NewReader(`{"tunnel_address":"10.91.0.255"}`))
+	bcastReq.Header.Set("Authorization", "Bearer test-static-key")
+	bcastRes := httptest.NewRecorder()
+	handler.ServeHTTP(bcastRes, bcastReq)
+	if bcastRes.Code != http.StatusBadRequest {
+		t.Fatalf("broadcast patch = %d, want 400", bcastRes.Code)
+	}
+}

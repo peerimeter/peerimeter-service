@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,8 @@ var (
 	ErrRevocationKeyConflict = noderegistration.ErrRevocationKeyConflict
 	ErrDuplicateKey          = noderegistration.ErrDuplicateKey
 	ErrDuplicateEndpoint     = noderegistration.ErrDuplicateEndpoint
+	ErrInvalidTunnelAddress  = noderegistration.ErrInvalidTunnelAddress
+	ErrAddressConflict       = noderegistration.ErrAddressConflict
 	ErrCIDROverlap           = errors.New("network CIDR overlaps another network")
 	ErrInvalidNetwork        = errors.New("network configuration is invalid")
 )
@@ -39,6 +42,7 @@ const (
 	operationNode
 	operationCreateNetwork
 	operationRegisterNode
+	operationPatchNode
 	operationDeleteNode
 	operationDeleteNodeIfRevocationKey
 )
@@ -60,6 +64,9 @@ type write struct {
 	networkID             string
 	nodeID                string
 	value                 json.RawMessage
+	address               *netip.Addr
+	mtu                   *int
+	keepAlive             *int
 	expectedRevocationKey string
 	response              chan json.RawMessage
 	result                chan error
@@ -336,6 +343,14 @@ func (s *Store) PutNode(ctx context.Context, networkID, nodeID string, value jso
 	return s.submit(ctx, write{kind: operationNode, networkID: networkID, nodeID: nodeID, value: append(json.RawMessage(nil), value...), result: make(chan error, 1)})
 }
 
+// PatchNode atomically validates and updates a registered node's tunnel_address and/or config settings.
+func (s *Store) PatchNode(ctx context.Context, networkID, nodeID string, address *netip.Addr, mtu, keepAlive *int) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return ErrInvalidID
+	}
+	return s.submit(ctx, write{kind: operationPatchNode, networkID: networkID, nodeID: nodeID, address: address, mtu: mtu, keepAlive: keepAlive, result: make(chan error, 1)})
+}
+
 func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error {
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return ErrInvalidID
@@ -415,6 +430,27 @@ func (s *Store) apply(op write) error {
 		if err != nil {
 			return err
 		}
+	case operationPatchNode:
+		if len(n.Metadata) == 0 || len(n.Registrations[op.nodeID]) == 0 {
+			return ErrNotFound
+		}
+		if op.address != nil {
+			updated, err := noderegistration.UpdateAddress(op.nodeID, *op.address, n.Metadata, n.Registrations)
+			if err != nil {
+				return err
+			}
+			n.Registrations[op.nodeID] = updated
+		}
+		if op.mtu != nil || op.keepAlive != nil {
+			if n.Nodes == nil {
+				n.Nodes = make(map[string]json.RawMessage)
+			}
+			updatedCfg, err := noderegistration.MergeNodeSettings(n.Nodes[op.nodeID], op.mtu, op.keepAlive)
+			if err != nil {
+				return err
+			}
+			n.Nodes[op.nodeID] = updatedCfg
+		}
 	case operationNode:
 		if n.Nodes == nil {
 			n.Nodes = make(map[string]json.RawMessage)
@@ -485,6 +521,15 @@ func (s *Store) persistOperation(op write, next fileState, current network) erro
 		committed, err = s.persistNode(op.networkID, op.nodeID, op.value)
 	case operationRegisterNode:
 		committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
+	case operationPatchNode:
+		if op.address != nil {
+			committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
+		}
+		if err == nil && (op.mtu != nil || op.keepAlive != nil) {
+			var nodeCommitted bool
+			nodeCommitted, err = s.persistNode(op.networkID, op.nodeID, current.Nodes[op.nodeID])
+			committed = committed || nodeCommitted
+		}
 	case operationDeleteNode, operationDeleteNodeIfRevocationKey:
 		committed, err = s.deleteNodeFiles(op.networkID, op.nodeID, next)
 	default:
