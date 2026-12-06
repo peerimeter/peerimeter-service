@@ -1,0 +1,267 @@
+package postgresstore
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type agentUpdateJobRow struct {
+	ID            string `gorm:"primaryKey"`
+	NetworkID     string
+	NodeID        string
+	ReleaseTag    string
+	OS            string
+	Arch          string
+	ArtifactSHA   string
+	State         string
+	RequestedBy   string
+	QueuedAt      time.Time
+	ExpiresAt     time.Time
+	ClaimedAt     *time.Time
+	UpdatedAt     time.Time
+	Error         *string
+	ResultVersion *string
+	Attempt       int
+}
+
+func (agentUpdateJobRow) TableName() string { return "agent_update_jobs" }
+
+type agentUpdateAuditRow struct {
+	JobID      string
+	NetworkID  string
+	NodeID     string
+	Actor      string
+	Action     string
+	ReleaseTag string
+	OccurredAt time.Time
+}
+
+func (agentUpdateAuditRow) TableName() string { return "agent_update_job_audit" }
+
+func (s *Store) CreateAgentUpdateJobs(ctx context.Context, jobs []agentupdate.Job) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, job := range jobs {
+			row := agentUpdateJobRow{
+				ID: job.ID, NetworkID: job.NetworkID, NodeID: job.NodeID, ReleaseTag: job.ReleaseTag,
+				OS: job.OS, Arch: job.Arch, ArtifactSHA: job.ArtifactSHA, State: job.State,
+				RequestedBy: job.RequestedBy, QueuedAt: job.QueuedAt, ExpiresAt: job.ExpiresAt,
+				UpdatedAt: job.UpdatedAt, Attempt: 1,
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				if isUniqueViolation(err) {
+					return agentupdate.ErrConflict
+				}
+				return err
+			}
+			if err := appendAgentUpdateAudit(tx, job, job.RequestedBy, "queued", job.QueuedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) ListAgentUpdateJobs(ctx context.Context, networkID string, limit int) ([]agentupdate.Job, error) {
+	var rows []agentUpdateJobRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := expireAgentUpdateJobs(tx, "network_id = ?", []any{networkID}, time.Now().UTC()); err != nil {
+			return err
+		}
+		return tx.Where("network_id = ?", networkID).Order("queued_at DESC").Limit(limit).Find(&rows).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]agentupdate.Job, 0, len(rows))
+	for _, row := range rows {
+		jobs = append(jobs, row.job())
+	}
+	return jobs, nil
+}
+
+func (s *Store) ClaimAgentUpdateJob(ctx context.Context, networkID, nodeID string, now time.Time) (agentupdate.Job, error) {
+	var claimed agentUpdateJobRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := expireAgentUpdateJobs(tx, "network_id = ? AND node_id = ?", []any{networkID, nodeID}, now); err != nil {
+			return err
+		}
+		var candidate agentUpdateJobRow
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("network_id = ? AND node_id = ? AND state IN ('queued', 'waiting_for_agent') AND expires_at > ?", networkID, nodeID, now).
+			Order("queued_at ASC").First(&candidate).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return agentupdate.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		claimedAt := now
+		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", candidate.ID).
+			Updates(map[string]any{"state": "downloading", "claimed_at": claimedAt, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		candidate.State, candidate.ClaimedAt, candidate.UpdatedAt = "downloading", &claimedAt, now
+		claimed = candidate
+		return appendAgentUpdateAudit(tx, candidate.job(), candidate.NodeID, "claimed", now)
+	})
+	if err != nil {
+		return agentupdate.Job{}, err
+	}
+	return claimed.job(), nil
+}
+
+func expireAgentUpdateJobs(tx *gorm.DB, scope string, args []any, now time.Time) error {
+	var expired []agentUpdateJobRow
+	queryArgs := append([]any{now}, args...)
+	queryArgs = append(queryArgs, now)
+	if err := tx.Raw("UPDATE agent_update_jobs SET state = 'expired', updated_at = ? WHERE "+scope+" AND state IN ('queued', 'waiting_for_agent') AND expires_at <= ? RETURNING *", queryArgs...).Scan(&expired).Error; err != nil {
+		return err
+	}
+	for _, row := range expired {
+		if err := appendAgentUpdateAudit(tx, row.job(), "system", "expired", now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, jobID, state, safeError, resultVersion string, now time.Time) (agentupdate.Job, error) {
+	var updated agentUpdateJobRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current agentUpdateJobRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND network_id = ? AND node_id = ?", jobID, networkID, nodeID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return agentupdate.ErrNotFound
+			}
+			return err
+		}
+		if !validJobTransition(current.State, state) {
+			return agentupdate.ErrConflict
+		}
+		if state == "succeeded" && resultVersion != current.ReleaseTag {
+			return agentupdate.ErrConflict
+		}
+		updates := map[string]any{"state": state, "updated_at": now}
+		if safeError == "" {
+			updates["error"] = nil
+		} else {
+			updates["error"] = safeError
+		}
+		if resultVersion != "" {
+			updates["result_version"] = resultVersion
+		}
+		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+		current.State, current.UpdatedAt = state, now
+		if safeError == "" {
+			current.Error = nil
+		} else {
+			current.Error = &safeError
+		}
+		if resultVersion != "" {
+			current.ResultVersion = &resultVersion
+		}
+		updated = current
+		return appendAgentUpdateAudit(tx, current.job(), nodeID, state, now)
+	})
+	if err != nil {
+		return agentupdate.Job{}, err
+	}
+	return updated.job(), nil
+}
+
+func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor string, now time.Time, expiresAt time.Time) (agentupdate.Job, error) {
+	var retried agentUpdateJobRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current agentUpdateJobRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND network_id = ?", jobID, networkID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return agentupdate.ErrNotFound
+			}
+			return err
+		}
+		if current.State != "failed" && current.State != "expired" {
+			return agentupdate.ErrConflict
+		}
+		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(map[string]any{
+			"state": "queued", "requested_by": actor, "queued_at": now, "expires_at": expiresAt,
+			"updated_at": now, "claimed_at": nil, "error": nil, "result_version": nil, "attempt": gorm.Expr("attempt + 1"),
+		}).Error; err != nil {
+			return err
+		}
+		current.State, current.RequestedBy, current.QueuedAt, current.ExpiresAt, current.UpdatedAt = "queued", actor, now, expiresAt, now
+		current.ClaimedAt, current.Error, current.ResultVersion, current.Attempt = nil, nil, nil, current.Attempt+1
+		retried = current
+		return appendAgentUpdateAudit(tx, current.job(), actor, "retried", now)
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			return agentupdate.Job{}, agentupdate.ErrConflict
+		}
+		return agentupdate.Job{}, err
+	}
+	return retried.job(), nil
+}
+
+func (s *Store) ConsumeAgentUpdateProofNonce(ctx context.Context, networkID, nodeID, nonce string, now time.Time) (bool, error) {
+	var inserted int64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("DELETE FROM agent_update_proof_nonces WHERE created_at < ?", now.Add(-5*time.Minute)).Error; err != nil {
+			return err
+		}
+		result := tx.Exec("INSERT INTO agent_update_proof_nonces (network_id, node_id, nonce, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", networkID, nodeID, nonce, now)
+		inserted = result.RowsAffected
+		return result.Error
+	})
+	return inserted == 1, err
+}
+
+func appendAgentUpdateAudit(tx *gorm.DB, job agentupdate.Job, actor, action string, now time.Time) error {
+	return tx.Create(&agentUpdateAuditRow{JobID: job.ID, NetworkID: job.NetworkID, NodeID: job.NodeID, Actor: actor, Action: action, ReleaseTag: job.ReleaseTag, OccurredAt: now}).Error
+}
+
+func isUniqueViolation(err error) bool {
+	var postgresError *pgconn.PgError
+	return errors.As(err, &postgresError) && postgresError.Code == "23505"
+}
+
+func validJobTransition(current, next string) bool {
+	if current == next {
+		return true
+	}
+	transitions := map[string][]string{
+		"downloading": {"verifying", "failed"},
+		"verifying":   {"installing", "failed"},
+		"installing":  {"restarting", "succeeded", "failed", "rolled_back"},
+		"restarting":  {"succeeded", "failed", "rolled_back"},
+	}
+	for _, allowed := range transitions[current] {
+		if allowed == next {
+			return true
+		}
+	}
+	return false
+}
+
+func (row agentUpdateJobRow) job() agentupdate.Job {
+	job := agentupdate.Job{
+		ID: row.ID, Version: agentupdate.APIVersion, NetworkID: row.NetworkID, NodeID: row.NodeID,
+		ReleaseTag: row.ReleaseTag, OS: row.OS, Arch: row.Arch, ArtifactSHA: row.ArtifactSHA,
+		State: row.State, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
+		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt,
+	}
+	if row.Error != nil {
+		job.Error = *row.Error
+	}
+	if row.ResultVersion != nil {
+		job.ResultVersion = *row.ResultVersion
+	}
+	return job
+}

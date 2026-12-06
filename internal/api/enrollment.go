@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/networking"
 	"github.com/peerimeter/peerimeter-service/internal/noderegistration"
 )
+
+var safeRuntimeIdentifier = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 
 func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 	networkID, nodeID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
@@ -50,6 +53,24 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 	if issue := registrationValidationIssue(registration); issue.code != "" {
 		writeValidationError(w, http.StatusBadRequest, "node registration is invalid", issue)
 		return
+	}
+	if registration.CLIDeviceID != "" {
+		identityStore, ok := a.store.(CLIIdentityStore)
+		provided, hasToken := bearerToken(r)
+		if !ok || !hasToken || !strings.HasPrefix(provided, cliCredentialPrefix) {
+			writeError(w, http.StatusForbidden, "managed device identity requires an active CLI credential")
+			return
+		}
+		deviceID, valid, err := identityStore.ResolveCLICredential(r.Context(), hashCLISecret(provided), networkID, time.Now())
+		if err != nil {
+			a.logger.ErrorContext(r.Context(), "resolve managed device identity", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "managed device identity could not be verified")
+			return
+		}
+		if !valid || deviceID != registration.CLIDeviceID {
+			writeError(w, http.StatusForbidden, "managed device identity does not match the active CLI credential")
+			return
+		}
 	}
 	if registration.PublicEndpoint != "" {
 		endpoint, err := netip.ParseAddrPort(registration.PublicEndpoint)
@@ -152,6 +173,26 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	if len(registration.OS) > 32 || strings.ContainsAny(registration.OS, "\r\n\x00") {
 		return validationIssue{code: "invalid_os", field: "os"}
 	}
+	if registration.Arch != "" && !safeRuntimeIdentifier.MatchString(registration.Arch) {
+		return validationIssue{code: "invalid_arch", field: "arch"}
+	}
+	if !validRuntimeLabel(registration.WireGuardEngine, []string{"kernel", "userspace", "unknown"}) ||
+		!validRuntimeLabel(registration.WireGuardBackend, nil) || !validRuntimeLabel(registration.STUNSocket, nil) {
+		return validationIssue{code: "invalid_runtime_description", field: "wireguard_engine"}
+	}
+	if registration.CLIDeviceID != "" && !validCLIDeviceID(registration.CLIDeviceID) {
+		return validationIssue{code: "invalid_cli_device_id", field: "cli_device_id"}
+	}
+	if registration.AuthType != "" && registration.AuthType != "enrollment_token" && registration.AuthType != "cli_credential" {
+		return validationIssue{code: "invalid_auth_type", field: "auth_type"}
+	}
+	if (registration.AuthType == "cli_credential" && registration.CLIDeviceID == "") ||
+		(registration.AuthType != "cli_credential" && registration.CLIDeviceID != "") {
+		return validationIssue{code: "invalid_managed_identity", field: "cli_device_id"}
+	}
+	if !validRuntimeValue(registration.TermuxAppVersion, 64) {
+		return validationIssue{code: "invalid_termux_app_version", field: "termux_app_version"}
+	}
 	if registration.MTU != 0 && (registration.MTU < 576 || registration.MTU > 65535) {
 		return validationIssue{code: "invalid_mtu", field: "mtu"}
 	}
@@ -159,6 +200,40 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 		return validationIssue{code: "invalid_keepalive", field: "keepalive"}
 	}
 	return validationIssue{}
+}
+
+func validRuntimeValue(value string, maxLength int) bool {
+	if len(value) > maxLength || strings.ContainsAny(value, "\r\n\x00") {
+		return false
+	}
+	return true
+}
+
+func validRuntimeLabel(value string, allowed []string) bool {
+	if value == "" {
+		return true
+	}
+	if len(allowed) > 0 {
+		for _, candidate := range allowed {
+			if value == candidate {
+				return true
+			}
+		}
+		return false
+	}
+	if len(value) > 64 || value[0] == '-' || value[len(value)-1] == '-' {
+		return false
+	}
+	for _, char := range value {
+		if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validCLIDeviceID(value string) bool {
+	return len(value) <= 128 && pkceValuePattern.MatchString(value)
 }
 
 func validAgentCLIVersion(version string) bool {
@@ -232,20 +307,28 @@ type nodeIPv6Status struct {
 }
 
 type nodeRegistration struct {
-	Version           int                                 `json:"version"`
-	AgentCLIVersion   string                              `json:"agent_cli_version,omitempty"`
-	PublicKey         string                              `json:"public_key"`
-	RevocationKey     string                              `json:"revocation_key,omitempty"`
-	ListenPort        int                                 `json:"listen_port"`
-	PrimaryInterface  string                              `json:"primary_interface"`
-	LocalAddresses    []string                            `json:"local_addresses"`
-	PublicEndpoint    string                              `json:"public_endpoint,omitempty"`
-	EndpointCandidate *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
-	OS                string                              `json:"os,omitempty"`
-	MTU               int                                 `json:"mtu,omitempty"`
-	KeepAlive         *int                                `json:"keepalive,omitempty"`
-	IPv6              *nodeIPv6Status                     `json:"ipv6,omitempty"`
-	HostsFileManaged  *bool                               `json:"hosts_file_managed,omitempty"`
+	Version              int                                 `json:"version"`
+	AgentCLIVersion      string                              `json:"agent_cli_version,omitempty"`
+	CLIDeviceID          string                              `json:"cli_device_id,omitempty"`
+	AuthType             string                              `json:"auth_type,omitempty"`
+	PublicKey            string                              `json:"public_key"`
+	RevocationKey        string                              `json:"revocation_key,omitempty"`
+	ListenPort           int                                 `json:"listen_port"`
+	PrimaryInterface     string                              `json:"primary_interface"`
+	LocalAddresses       []string                            `json:"local_addresses"`
+	PublicEndpoint       string                              `json:"public_endpoint,omitempty"`
+	EndpointCandidate    *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
+	OS                   string                              `json:"os,omitempty"`
+	Arch                 string                              `json:"arch,omitempty"`
+	WireGuardEngine      string                              `json:"wireguard_engine,omitempty"`
+	WireGuardBackend     string                              `json:"wireguard_backend,omitempty"`
+	STUNSocket           string                              `json:"stun_socket,omitempty"`
+	MTU                  int                                 `json:"mtu,omitempty"`
+	KeepAlive            *int                                `json:"keepalive,omitempty"`
+	IPv6                 *nodeIPv6Status                     `json:"ipv6,omitempty"`
+	HostsFileManaged     *bool                               `json:"hosts_file_managed,omitempty"`
+	TermuxAppVersion     string                              `json:"termux_app_version,omitempty"`
+	AgentUpdateSupported bool                                `json:"agent_update_supported"`
 }
 
 func networkToken(key, networkID string) string {

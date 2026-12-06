@@ -267,6 +267,11 @@ token. Requests and responses use JSON. Config and registration documents use
 | `POST` | `/api/v1/cli/token` | Exchange a one-time authorization code and verifier for a network-scoped CLI credential. |
 | `POST` | `/api/v1/auth/logout` | Clear the current signed dashboard session cookie. |
 | `GET` | `/api/v1/version` | Return the running service release version. |
+| `GET` | `/api/v1/agent-updates/releases` | Return the ten most recent published stable agent releases and platform artifact SHA-256 digests. |
+| `POST` / `GET` | `/api/v1/networks/{networkID}/agent-updates` | Create one version-pinned update job per selected registered node, or list network jobs. |
+| `POST` | `/api/v1/networks/{networkID}/agent-updates/{jobID}/retry` | Retry a failed or expired update job. |
+| `POST` | `/api/v1/networks/{networkID}/nodes/{nodeID}/agent-updates/claim` | Claim an update using the network enrollment token or active CLI credential and this node's Ed25519 proof. |
+| `PUT` | `/api/v1/networks/{networkID}/nodes/{nodeID}/agent-updates/{jobID}/status` | Report a signed update state for this node-bound job. |
 | `GET` | `/api/v1/networks` | List managed network metadata. |
 | `POST` | `/api/v1/networks` | Create a managed network. |
 | `GET` | `/api/v1/networks/{networkID}` | Read network metadata. |
@@ -302,6 +307,20 @@ peer registrations and the operator must stop/leave the network on the agent.
 CLI credentials have no automatic expiry and remain valid until explicitly
 revoked; a change to GitHub team membership does not automatically revoke an
 already issued device credential. Dashboard administrators can revoke it.
+
+Remote agent update jobs require PostgreSQL storage for durable job state and
+audit history. With file storage, the release catalog remains available, while
+job create, list, retry, claim, and status endpoints return `503`. A node is
+managed for updates only after API URL enrollment and registration with a
+revocation signing key and a recognized `auth_type`; CLI credential enrollment
+also requires its device credential to remain active. Each claim and status
+report includes a fresh node signature bound to the network and node. The
+network enrollment token is derived from the service management key and cannot
+be revoked independently; rotate that key to invalidate enrollment tokens.
+Static JSON configurations are not managed registrations and cannot receive
+update jobs. Native update support is reported separately as
+`agent_update_supported`, and an update also requires a published artifact for
+the node's OS and architecture.
 
 `PUT` config requests accept any JSON object with `"version": 1`; the service
 stores and returns that document. Creating a network requires a canonical

@@ -198,20 +198,46 @@ func (s *Store) ListCLICredentials(ctx context.Context, username string) ([]clia
 }
 
 func (s *Store) RevokeCLICredential(ctx context.Context, id, username string, now time.Time) error {
-	query := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
-		Where("id = ? AND revoked_at IS NULL", id)
-	if username != "" {
-		query = query.Where("username = ?", username)
-	}
-	result := query.
-		Update("revoked_at", now)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return cliauth.ErrNotFound
-	}
-	return nil
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var credential cliCredentialRow
+		query := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND revoked_at IS NULL", id)
+		if username != "" {
+			query = query.Where("username = ?", username)
+		}
+		if err := query.First(&credential).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return cliauth.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := tx.Model(&cliCredentialRow{}).Where("id = ?", id).Update("revoked_at", now).Error; err != nil {
+			return err
+		}
+		var networkIDs []string
+		if err := json.Unmarshal(credential.NetworkIDs, &networkIDs); err != nil {
+			return err
+		}
+		if len(networkIDs) == 0 {
+			return nil
+		}
+		var canceled []agentUpdateJobRow
+		if err := tx.Raw(`UPDATE agent_update_jobs AS jobs
+			SET state = 'failed', error = 'credential_revoked', updated_at = ?
+			FROM registrations
+			WHERE registrations.network_id = jobs.network_id AND registrations.node_id = jobs.node_id
+			AND registrations.document ->> 'cli_device_id' = ?
+			AND registrations.document ->> 'auth_type' = 'cli_credential'
+			AND jobs.network_id IN ?
+			AND jobs.state IN ('queued', 'waiting_for_agent', 'downloading', 'verifying', 'installing', 'restarting')
+			RETURNING jobs.*`, now, credential.DeviceID, networkIDs).Scan(&canceled).Error; err != nil {
+			return err
+		}
+		for _, row := range canceled {
+			if err := appendAgentUpdateAudit(tx, row.job(), "system", "credential_revoked", now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networkID string, now time.Time) (bool, error) {
@@ -236,4 +262,40 @@ func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networ
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *Store) ResolveCLICredential(ctx context.Context, tokenHash, networkID string, now time.Time) (string, bool, error) {
+	scope, err := json.Marshal([]string{networkID})
+	if err != nil {
+		return "", false, err
+	}
+	var credential cliCredentialRow
+	err = s.db.WithContext(ctx).
+		Select("id", "device_id").
+		Where("token_hash = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, string(scope)).
+		First(&credential).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("id = ? AND token_hash = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, now.Add(-time.Minute)).
+		Update("last_used_at", now).Error; err != nil {
+		return "", false, err
+	}
+	return credential.DeviceID, true, nil
+}
+
+func (s *Store) HasActiveCLIDeviceCredential(ctx context.Context, networkID, deviceID string) (bool, error) {
+	scope, err := json.Marshal([]string{networkID})
+	if err != nil {
+		return false, err
+	}
+	var count int64
+	err = s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("device_id = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", deviceID, string(scope)).
+		Count(&count).Error
+	return count > 0, err
 }
