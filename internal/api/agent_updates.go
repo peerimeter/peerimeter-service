@@ -167,21 +167,14 @@ func (a *API) retryAgentUpdateJob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	jobs, err := store.ListAgentUpdateJobs(r.Context(), networkID, 500)
-	if err != nil {
-		a.logger.ErrorContext(r.Context(), "check agent update retry eligibility", "error", err)
-		writeError(w, http.StatusInternalServerError, "could not check agent update retry eligibility")
+	existing, err := store.GetAgentUpdateJob(r.Context(), networkID, jobID)
+	if errors.Is(err, agentupdate.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "agent update job not found")
 		return
 	}
-	var existing *agentupdate.Job
-	for i := range jobs {
-		if jobs[i].ID == jobID {
-			existing = &jobs[i]
-			break
-		}
-	}
-	if existing == nil {
-		writeError(w, http.StatusNotFound, "agent update job not found")
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "load agent update retry target", "error", err)
+		writeError(w, http.StatusInternalServerError, "could not check agent update retry eligibility")
 		return
 	}
 	nodes, err := a.store.ListRegisteredNodes(r.Context(), networkID)

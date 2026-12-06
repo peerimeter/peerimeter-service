@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +53,45 @@ func TestReleaseCatalogCacheMarksCachedCatalogStaleOnRefreshFailure(t *testing.T
 	catalog := cache.get(context.Background(), now)
 	if !catalog.Available || !catalog.Stale || catalog.LatestTag != "v1.2.0" || catalog.Error == "" {
 		t.Fatalf("stale catalog = %#v", catalog)
+	}
+}
+
+func TestReleaseCatalogCacheCoalescesConcurrentRefreshes(t *testing.T) {
+	var requests atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		fmt.Fprint(w, `[{"tag_name":"v1.2.0","published_at":"2026-12-01T10:00:00Z","assets":[{"name":"peerimeter-agent-linux-x86_64","digest":"sha256:`+strings.Repeat("a", 64)+`"}]}]`)
+	}))
+	defer server.Close()
+	cache := &releaseCatalogCache{client: server.Client(), endpoint: server.URL, cacheTTL: time.Minute}
+	const callers = 8
+	results := make(chan agentupdate.Catalog, callers)
+	var ready sync.WaitGroup
+	ready.Add(callers)
+	start := make(chan struct{})
+	for range callers {
+		go func() {
+			ready.Done()
+			<-start
+			results <- cache.get(context.Background(), time.Now().UTC())
+		}()
+	}
+	ready.Wait()
+	close(start)
+	<-started
+	close(release)
+	for range callers {
+		if catalog := <-results; !catalog.Available || catalog.LatestTag != "v1.2.0" {
+			t.Fatalf("concurrent catalog = %#v", catalog)
+		}
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("concurrent refresh requests = %d, want 1", got)
 	}
 }
 
@@ -182,6 +223,10 @@ func (store *agentUpdateProofStore) CreateAgentUpdateJobs(context.Context, []age
 
 func (store *agentUpdateProofStore) ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error) {
 	return nil, nil
+}
+
+func (store *agentUpdateProofStore) GetAgentUpdateJob(context.Context, string, string) (agentupdate.Job, error) {
+	return agentupdate.Job{}, agentupdate.ErrNotFound
 }
 
 func (store *agentUpdateProofStore) ClaimAgentUpdateJob(context.Context, string, string, time.Time) (agentupdate.Job, error) {
