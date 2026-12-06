@@ -83,22 +83,41 @@ func (s *Store) PreviouslyVerified(ctx context.Context, network, node string, si
 	return events, rows.Err()
 }
 
-func (s *Store) PreviouslyUnverified(ctx context.Context, network, node string, since time.Time) ([]endpointaudit.Event, error) {
+func (s *Store) PreviouslyUnverified(ctx context.Context, network, node string, since time.Time, filter endpointaudit.RecoveryFilter) ([]endpointaudit.Event, error) {
+	peerFilters, err := json.Marshal(filter.Peers)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.WithContext(ctx).Raw(`
-		SELECT DISTINCT ON (document->>'peer_node_id') document
+		SELECT DISTINCT ON (failed.document->>'peer_node_id') failed.document
 		FROM endpoint_audit failed
-		WHERE network_id = ? AND node_id = ? AND received_at >= ?
-		  AND origin = 'agent' AND document->>'kind' = 'peer_verification_reported'
-		  AND document->>'result' = 'unverified' AND document->>'endpoint' <> ''
-		  AND COALESCE(document->>'previous_attempt_id', '') = ''
+		WHERE failed.network_id = ? AND failed.node_id = ? AND failed.received_at >= ?
+		  AND failed.origin = 'agent' AND failed.document->>'kind' = 'peer_verification_reported'
+		  AND failed.document->>'result' = 'unverified' AND failed.document->>'endpoint' <> ''
+		  AND COALESCE(failed.document->>'attempt_id', '') <> ''
+		  AND COALESCE(failed.document->>'previous_attempt_id', '') = ''
+		  AND failed.document->>'node_key_id' = ?
+		  AND EXISTS (
+			SELECT 1 FROM jsonb_each(?::jsonb) AS current_peer(peer_id, revisions)
+			WHERE current_peer.peer_id = failed.document->>'peer_node_id'
+			  AND current_peer.revisions->>'peer_key_id' = failed.document->>'peer_key_id'
+			  AND current_peer.revisions->>'endpoint_revision' = COALESCE(failed.document->>'endpoint_revision', '')
+			  AND current_peer.revisions->>'peer_endpoint_revision' = COALESCE(failed.document->>'peer_endpoint_revision', '')
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM endpoint_audit issued
+			WHERE issued.network_id = failed.network_id AND issued.node_id = failed.node_id
+			  AND issued.origin = 'agent' AND issued.document->>'kind' = 'attempt_retry_requested'
+			  AND issued.document->>'attempt_id' = failed.document->>'attempt_id'
+		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM endpoint_audit retry
 			WHERE retry.network_id = failed.network_id AND retry.node_id = failed.node_id
 			  AND retry.origin = 'agent' AND retry.document->>'kind' = 'attempt_retry_requested'
 			  AND retry.document->>'previous_attempt_id' = failed.document->>'attempt_id'
 		  )
-		ORDER BY document->>'peer_node_id', id DESC
-	`, network, node, since).Rows()
+		ORDER BY failed.document->>'peer_node_id', failed.id DESC
+	`, network, node, since, filter.NodeKeyID, string(peerFilters)).Rows()
 	if err != nil {
 		return nil, err
 	}

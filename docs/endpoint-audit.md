@@ -94,12 +94,13 @@ time, with at most one new revision per node every two minutes.
 pair offers from recent candidates and the server time. Both peers receive
 the same attempt ID and window. At startup an agent can use `history=1` to
 recover its own previous endpoint hints from the last 24 hours. A verified hint
-still requires a fresh handshake. An unverified attempt may receive one retry
-offer after one minute when its recorded endpoint revisions and peer keys still
-match current registrations. The offer carries the original completion time and
-endpoint so the agent can accept only a handshake observed later on that same
-endpoint. Each retry has a new attempt ID linked to the preceding attempt; the
-audit flow prevents another retry for that attempt.
+still requires a fresh handshake. An unverified attempt completed within the
+last 24 hours may receive one retry offer after one minute when its recorded
+endpoint revisions and peer keys still match current registrations. The offer
+carries the original completion time and endpoint so the agent can accept only
+a handshake observed later on that same endpoint. Each retry has a new attempt
+ID linked to the preceding attempt; the audit flow prevents another retry for
+that attempt.
 
 `PUT /api/v1/networks/{networkID}/nodes/{nodeID}/peer-health` replaces the
 reporting node's current directional observations. Operators read them with
