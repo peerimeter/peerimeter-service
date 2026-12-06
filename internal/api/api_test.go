@@ -783,8 +783,14 @@ func TestValidRegistration(t *testing.T) {
 			r := valid
 			r.Arch = "arm64"
 			r.AuthType = "enrollment_token"
+			r.WireGuardEngine = "userspace"
+			r.WireGuardBackend = "linux-wireguard-go"
+			r.STUNSocket = "shared-wireguard-socket"
+			r.TermuxAppVersion = "0.118.0"
 			return r
 		}(), want: true},
+		{name: "invalid runtime metadata", registration: func() nodeRegistration { r := valid; r.WireGuardBackend = "unsafe\nvalue"; return r }()},
+		{name: "invalid runtime label", registration: func() nodeRegistration { r := valid; r.WireGuardEngine = "Userspace"; return r }()},
 		{name: "unknown auth type rejected", registration: func() nodeRegistration { r := valid; r.AuthType = "bearer"; return r }()},
 		{name: "credential device ID requires CLI auth type", registration: func() nodeRegistration { r := valid; r.CLIDeviceID = strings.Repeat("a", 43); return r }()},
 	}

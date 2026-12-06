@@ -183,6 +183,10 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	if registration.Arch != "" && !safeRuntimeIdentifier.MatchString(registration.Arch) {
 		return validationIssue{code: "invalid_arch", field: "arch"}
 	}
+	if !validOptionalRuntimeLabel(registration.WireGuardEngine) || !validOptionalRuntimeLabel(registration.WireGuardBackend) ||
+		!validOptionalRuntimeLabel(registration.STUNSocket) || !validOptionalRuntimeVersion(registration.TermuxAppVersion) {
+		return validationIssue{code: "invalid_runtime_metadata", field: "runtime_metadata"}
+	}
 	if registration.CLIDeviceID != "" && !validCLIDeviceID(registration.CLIDeviceID) {
 		return validationIssue{code: "invalid_cli_device_id", field: "cli_device_id"}
 	}
@@ -208,6 +212,33 @@ func validCLIDeviceID(value string) bool {
 
 func validAgentCLIVersion(version string) bool {
 	return len(version) <= 64 && !strings.ContainsAny(version, "\r\n\x00")
+}
+
+func validOptionalRuntimeLabel(value string) bool {
+	if value == "" {
+		return true
+	}
+	if len(value) > 64 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-' || char == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validOptionalRuntimeVersion(value string) bool {
+	if len(value) > 64 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, char := range value {
+		if char < 0x20 || char > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func validListenPort(port int) bool {
@@ -295,6 +326,10 @@ type nodeRegistration struct {
 	IPv6                 *nodeIPv6Status                     `json:"ipv6,omitempty"`
 	HostsFileManaged     *bool                               `json:"hosts_file_managed,omitempty"`
 	AgentUpdateSupported bool                                `json:"agent_update_supported"`
+	WireGuardEngine      string                              `json:"wireguard_engine,omitempty"`
+	WireGuardBackend     string                              `json:"wireguard_backend,omitempty"`
+	STUNSocket           string                              `json:"stun_socket,omitempty"`
+	TermuxAppVersion     string                              `json:"termux_app_version,omitempty"`
 }
 
 func networkToken(key, networkID string) string {
