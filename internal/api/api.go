@@ -44,21 +44,25 @@ type ConfigStore interface {
 }
 
 type API struct {
-	key                   string
-	publicURL             string
-	dashboardURL          string
-	requireHTTPS          bool
-	store                 ConfigStore
-	releaseCatalog        *releaseCatalogCache
-	logger                *slog.Logger
-	allowedOrigins        map[string]bool
-	auth                  *GitHubAuth
-	passwordLogin         bool
-	sessionSecret         string
-	cliExchangeMu         sync.Mutex
-	cliExchangeIPs        map[string]cliExchangeWindow
-	cliCredentialAuthKeys map[string]cliExchangeWindow
-	trustedProxyCIDRs     []netip.Prefix
+	key                      string
+	publicURL                string
+	dashboardURL             string
+	requireHTTPS             bool
+	store                    ConfigStore
+	releaseCatalog           *releaseCatalogCache
+	logger                   *slog.Logger
+	allowedOrigins           map[string]bool
+	auth                     *GitHubAuth
+	passwordLogin            bool
+	sessionSecret            string
+	cliExchangeMu            sync.Mutex
+	cliExchangeIPs           map[string]cliExchangeWindow
+	cliCredentialAuthKeys    map[string]cliExchangeWindow
+	cliKnownCredentialHashes map[string]struct{}
+	cliCredentialLookupIPs   map[string]cliExchangeWindow
+	cliCredentialRestoreAt   time.Time
+	cliCredentialHashesReady bool
+	trustedProxyCIDRs        []netip.Prefix
 }
 
 // CLIAuthStore persists one-time CLI authorizations and revocable credentials.
@@ -76,6 +80,14 @@ type CLIAuthStore interface {
 type CLIIdentityStore interface {
 	ResolveCLICredential(context.Context, string, string, time.Time) (string, bool, error)
 	HasActiveCLIDeviceCredential(context.Context, string, string) (bool, error)
+}
+
+type CLICredentialHashStore interface {
+	ActiveCLICredentialTokenHashes(context.Context, int) ([]string, error)
+}
+
+type CLICredentialRevocationHashStore interface {
+	CLICredentialTokenHash(context.Context, string) (string, error)
 }
 
 type CLIPeerEligibilityStore interface {
@@ -132,7 +144,8 @@ func NewWithAuth(options Options) http.Handler {
 	if dashboardURL == "" {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
+	a.restoreCLICredentialHashes()
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {

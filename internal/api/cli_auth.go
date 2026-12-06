@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,8 @@ const (
 	cliExchangeAttemptLimit   = 12
 	cliCredentialLookupLimit  = 600 // Per-credential budget bounds repeated unauthenticated database lookups without sharing a NAT-wide bucket.
 	cliExchangeMaxIPEntries   = 4096
+	cliCredentialKnownLimit   = cliauth.MaxActiveCredentials
+	cliCredentialRestoreRetry = 5 * time.Second
 	cliExchangeOverflowKey    = "__cli_auth_rate_limit_overflow__"
 	cliCredentialNetworkLimit = 64
 )
@@ -290,12 +293,16 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, cliauth.ErrNotFound) {
 			writeError(w, http.StatusUnauthorized, "CLI authorization code is invalid, expired, or already used")
+		} else if errors.Is(err, cliauth.ErrCredentialLimit) {
+			writeErrorCode(w, http.StatusConflict, "cli_credential_limit_reached", "the service has reached its active CLI credential limit")
 		} else {
 			a.logger.ErrorContext(r.Context(), "exchange CLI authorization code", "error", err)
 			writeError(w, http.StatusInternalServerError, "could not issue CLI credential")
 		}
 		return
 	}
+	a.forgetCLICredentialHash(credential.ReplacedTokenHash)
+	a.registerCLICredentialHash(hashCLISecret(cliCredentialPrefix+secret), time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{"credential_id": credential.ID, "credential": cliCredentialPrefix + secret, "network_ids": credential.NetworkIDs})
 }
 
@@ -303,8 +310,133 @@ func (a *API) allowCLIAuthAttempt(remoteAddr string, now time.Time) bool {
 	return a.allowCLIAttempt(a.cliExchangeIPs, rateLimitAddress(remoteAddr), now, cliExchangeAttemptLimit)
 }
 
-func (a *API) allowCLICredentialLookup(tokenHash string, now time.Time) bool {
-	return a.allowCLIAttempt(a.cliCredentialAuthKeys, tokenHash, now, cliCredentialLookupLimit)
+func (a *API) allowCLICredentialLookup(tokenHash, remoteAddr string, now time.Time) (bool, bool) {
+	a.cliExchangeMu.Lock()
+	_, known := a.cliKnownCredentialHashes[tokenHash]
+	if known {
+		window, exists := a.cliCredentialAuthKeys[tokenHash]
+		if !exists || now.Sub(window.startedAt) >= cliExchangeWindowLength {
+			window = cliExchangeWindow{startedAt: now}
+			if !exists && len(a.cliCredentialAuthKeys) >= cliCredentialKnownLimit {
+				for key, entry := range a.cliCredentialAuthKeys {
+					if now.Sub(entry.startedAt) >= cliExchangeWindowLength {
+						delete(a.cliCredentialAuthKeys, key)
+					}
+				}
+			}
+		}
+		if window.attempts >= cliCredentialLookupLimit {
+			a.cliExchangeMu.Unlock()
+			return true, false
+		}
+		if exists || len(a.cliCredentialAuthKeys) < cliCredentialKnownLimit {
+			window.attempts++
+			a.cliCredentialAuthKeys[tokenHash] = window
+			a.cliExchangeMu.Unlock()
+			return true, true
+		}
+		a.cliExchangeMu.Unlock()
+		return true, a.allowCLIAttempt(a.cliCredentialLookupIPs, rateLimitAddress(remoteAddr), now, cliCredentialLookupLimit)
+	}
+	a.cliExchangeMu.Unlock()
+	if a.allowCLIAttempt(a.cliCredentialLookupIPs, rateLimitAddress(remoteAddr), now, cliCredentialLookupLimit) {
+		return false, true
+	}
+	a.restoreCLICredentialHashes()
+	a.cliExchangeMu.Lock()
+	_, restored := a.cliKnownCredentialHashes[tokenHash]
+	a.cliExchangeMu.Unlock()
+	if restored {
+		return a.allowCLICredentialLookup(tokenHash, remoteAddr, now)
+	}
+	return false, false
+}
+
+func (a *API) rememberCLICredentialLookup(tokenHash string, now time.Time) {
+	a.addCLICredentialHash(tokenHash, now, 1)
+}
+
+func (a *API) registerCLICredentialHash(tokenHash string, now time.Time) {
+	a.addCLICredentialHash(tokenHash, now, 0)
+}
+
+func (a *API) addCLICredentialHash(tokenHash string, now time.Time, attempts int) {
+	a.cliExchangeMu.Lock()
+	defer a.cliExchangeMu.Unlock()
+	if a.cliCredentialAuthKeys == nil {
+		a.cliCredentialAuthKeys = make(map[string]cliExchangeWindow)
+	}
+	if a.cliKnownCredentialHashes == nil {
+		a.cliKnownCredentialHashes = make(map[string]struct{})
+	}
+	if _, exists := a.cliKnownCredentialHashes[tokenHash]; !exists && len(a.cliKnownCredentialHashes) >= cliCredentialKnownLimit {
+		return
+	}
+	a.cliKnownCredentialHashes[tokenHash] = struct{}{}
+	window, exists := a.cliCredentialAuthKeys[tokenHash]
+	if !exists && attempts == 0 {
+		return
+	}
+	if !exists && len(a.cliCredentialAuthKeys) >= cliCredentialKnownLimit {
+		for key, entry := range a.cliCredentialAuthKeys {
+			if now.Sub(entry.startedAt) >= cliExchangeWindowLength {
+				delete(a.cliCredentialAuthKeys, key)
+			}
+		}
+		if len(a.cliCredentialAuthKeys) >= cliCredentialKnownLimit {
+			return
+		}
+	}
+	if !exists || now.Sub(window.startedAt) >= cliExchangeWindowLength {
+		window = cliExchangeWindow{startedAt: now}
+	}
+	if exists || len(a.cliCredentialAuthKeys) < cliCredentialKnownLimit {
+		window.attempts += attempts
+		a.cliCredentialAuthKeys[tokenHash] = window
+	}
+}
+
+func (a *API) restoreCLICredentialHashes() {
+	store, ok := a.store.(CLICredentialHashStore)
+	if !ok {
+		a.cliExchangeMu.Lock()
+		a.cliCredentialHashesReady = true
+		a.cliExchangeMu.Unlock()
+		return
+	}
+	now := time.Now()
+	a.cliExchangeMu.Lock()
+	if a.cliCredentialHashesReady || now.Sub(a.cliCredentialRestoreAt) < cliCredentialRestoreRetry {
+		a.cliExchangeMu.Unlock()
+		return
+	}
+	a.cliCredentialRestoreAt = now
+	a.cliExchangeMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hashes, err := store.ActiveCLICredentialTokenHashes(ctx, cliCredentialKnownLimit)
+	if err != nil {
+		if a.logger != nil {
+			a.logger.ErrorContext(ctx, "restore CLI credential lookup state", "error", err)
+		}
+		return
+	}
+	for _, hash := range hashes {
+		a.registerCLICredentialHash(hash, now)
+	}
+	a.cliExchangeMu.Lock()
+	a.cliCredentialHashesReady = true
+	a.cliExchangeMu.Unlock()
+}
+
+func (a *API) forgetCLICredentialHash(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	a.cliExchangeMu.Lock()
+	defer a.cliExchangeMu.Unlock()
+	delete(a.cliKnownCredentialHashes, tokenHash)
+	delete(a.cliCredentialAuthKeys, tokenHash)
 }
 
 func (a *API) allowCLIAttempt(windows map[string]cliExchangeWindow, rateLimitKey string, now time.Time, limit int) bool {
@@ -414,7 +546,16 @@ func (a *API) revokeCLICredential(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := store.RevokeCLICredential(r.Context(), chi.URLParam(r, "credentialID"), "", time.Now()); err != nil {
+	credentialID := chi.URLParam(r, "credentialID")
+	tokenHash := ""
+	if hashStore, ok := a.store.(CLICredentialRevocationHashStore); ok {
+		var err error
+		tokenHash, err = hashStore.CLICredentialTokenHash(r.Context(), credentialID)
+		if err != nil && !errors.Is(err, cliauth.ErrNotFound) {
+			a.logger.ErrorContext(r.Context(), "read CLI credential lookup state", "error", err)
+		}
+	}
+	if err := store.RevokeCLICredential(r.Context(), credentialID, "", time.Now()); err != nil {
 		if errors.Is(err, cliauth.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "CLI credential not found")
 		} else {
@@ -423,6 +564,7 @@ func (a *API) revokeCLICredential(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	a.forgetCLICredentialHash(tokenHash)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -306,7 +306,9 @@ rejected. To remove access fully, an administrator must delete the network's
 peer registrations and the operator must stop/leave the network on the agent.
 CLI credentials have no automatic expiry and remain valid until explicitly
 revoked; a change to GitHub team membership does not automatically revoke an
-already issued device credential. Dashboard administrators can revoke it.
+already issued device credential. Dashboard administrators can revoke it. The
+service permits up to 65,536 active CLI credentials; issuing another returns
+`409 cli_credential_limit_reached` until a credential is revoked.
 
 Remote agent update jobs require PostgreSQL storage for durable job state and
 audit history. With file storage, the release catalog remains available, while
