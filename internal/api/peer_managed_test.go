@@ -17,7 +17,8 @@ func TestPeerListBatchesCLIEligibilityAndKeepsEnrollmentIndependent(t *testing.T
 	publicKey := make([]byte, ed25519.PublicKeySize)
 	publicKey[0] = 1
 	cliPeer, _ := json.Marshal(map[string]string{
-		"auth_type": "cli_credential", "cli_device_id": "cli-device",
+		"auth_type": "cli_credential", "cli_device_id": "cli-device", "wireguard_engine": "userspace",
+		"wireguard_backend": "linux-wireguard-go", "stun_socket": "shared-wireguard-socket", "termux_app_version": "0.118.0",
 		"revocation_key": base64.StdEncoding.EncodeToString(publicKey),
 	})
 	enrollmentPeer, _ := json.Marshal(map[string]string{
@@ -49,6 +50,14 @@ func TestPeerListBatchesCLIEligibilityAndKeepsEnrollmentIndependent(t *testing.T
 	}
 	if _, exposed := body.Peers["node-cli"]["cli_device_id"]; exposed {
 		t.Fatal("peer response exposed cli_device_id")
+	}
+	for field, want := range map[string]any{
+		"auth_type": "cli_credential", "wireguard_engine": "userspace",
+		"wireguard_backend": "linux-wireguard-go", "stun_socket": "shared-wireguard-socket", "termux_app_version": "0.118.0",
+	} {
+		if got := body.Peers["node-cli"][field]; got != want {
+			t.Errorf("peer field %s = %#v, want %#v", field, got, want)
+		}
 	}
 	store.lookupErr = nil
 	store.lookups = 0
