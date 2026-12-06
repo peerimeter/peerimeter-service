@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
@@ -30,6 +31,63 @@ func TestCLICredentialLockKey(t *testing.T) {
 	}
 	if first != same || first == other || strings.ContainsRune(first, '\x00') {
 		t.Fatalf("lock key encoding is not stable and unambiguous: first=%q same=%q other=%q", first, same, other)
+	}
+}
+
+func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	networkID := fmt.Sprintf("update-%d", now.UnixNano())
+	nodeID := "node-a"
+	deviceID := fmt.Sprintf("device-%d", now.UnixNano())
+	credentialID := fmt.Sprintf("credential-%d", now.UnixNano())
+	if err := store.CreateNetwork(ctx, networkID, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Update test","cidr":"10.253.0.0/24"}`, networkID))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", networkID) })
+	doc, _ := json.Marshal(map[string]string{"auth_type": "cli_credential", "cli_device_id": deviceID})
+	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: "test-key", Document: doc}).Error; err != nil {
+		t.Fatal(err)
+	}
+	networkIDs, _ := json.Marshal([]string{networkID})
+	if err := store.db.Create(&cliCredentialRow{ID: credentialID, DeviceID: deviceID, Username: "operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	queued := agentupdate.Job{ID: "job-revocation-0000000000000001", NetworkID: networkID, NodeID: nodeID, ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test", State: "queued", RequestedBy: "operator", QueuedAt: now, ExpiresAt: now.Add(time.Hour), UpdatedAt: now}
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{queued}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeCLICredential(ctx, credentialID, "operator", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := store.ListAgentUpdateJobs(ctx, networkID, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].State != "failed" || jobs[0].Error != "credential_revoked" {
+		t.Fatalf("revoked update job = %#v, err=%v", jobs, err)
+	}
+	var revokeAudits int64
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", queued.ID, "credential_revoked").Count(&revokeAudits).Error; err != nil || revokeAudits != 1 {
+		t.Fatalf("credential revocation audit count = %d, err=%v", revokeAudits, err)
+	}
+	expired := agentupdate.Job{ID: "job-expired-00000000000000000001", NetworkID: networkID, NodeID: nodeID, ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test", State: "queued", RequestedBy: "operator", QueuedAt: now.Add(time.Second), ExpiresAt: now.Add(-time.Second), UpdatedAt: now}
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{expired}); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err = store.ListAgentUpdateJobs(ctx, networkID, 10)
+	if err != nil || len(jobs) != 2 || jobs[0].State != "expired" {
+		t.Fatalf("expired update job = %#v, err=%v", jobs, err)
+	}
+	var expiryAudits int64
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", expired.ID, "expired").Count(&expiryAudits).Error; err != nil || expiryAudits != 1 {
+		t.Fatalf("expiry audit count = %d, err=%v", expiryAudits, err)
 	}
 }
 

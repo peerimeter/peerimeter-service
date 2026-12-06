@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	corsorigin "github.com/peerimeter/peerimeter-service/internal/origin"
 )
@@ -48,6 +49,7 @@ type API struct {
 	dashboardURL         string
 	requireHTTPS         bool
 	store                ConfigStore
+	releaseCatalog       *releaseCatalogCache
 	logger               *slog.Logger
 	allowedOrigins       map[string]bool
 	auth                 *GitHubAuth
@@ -69,6 +71,20 @@ type CLIAuthStore interface {
 	ListCLICredentials(context.Context, string) ([]cliauth.Credential, error)
 	RevokeCLICredential(context.Context, string, string, time.Time) error
 	AuthenticateCLICredential(context.Context, string, string, time.Time) (bool, error)
+}
+
+type CLIIdentityStore interface {
+	ResolveCLICredential(context.Context, string, string, time.Time) (string, bool, error)
+	HasActiveCLIDeviceCredential(context.Context, string, string) (bool, error)
+}
+
+type AgentUpdateStore interface {
+	CreateAgentUpdateJobs(context.Context, []agentupdate.Job) error
+	ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error)
+	ClaimAgentUpdateJob(context.Context, string, string, time.Time) (agentupdate.Job, error)
+	UpdateAgentUpdateJob(context.Context, string, string, string, string, string, string, time.Time) (agentupdate.Job, error)
+	RetryAgentUpdateJob(context.Context, string, string, string, time.Time, time.Time) (agentupdate.Job, error)
+	ConsumeAgentUpdateProofNonce(context.Context, string, string, string, time.Time) (bool, error)
 }
 
 type AuthOptions struct {
@@ -111,7 +127,7 @@ func NewWithAuth(options Options) http.Handler {
 	if dashboardURL == "" {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {
@@ -145,6 +161,10 @@ func NewWithAuth(options Options) http.Handler {
 	r.Group(func(r chi.Router) {
 		r.Use(a.authenticate)
 		r.Get("/api/v1/version", a.getVersion)
+		r.With(a.authenticateManagement).Get("/api/v1/agent-updates/releases", a.listAgentUpdateReleases)
+		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/agent-updates", a.createAgentUpdateJobs)
+		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/agent-updates", a.listAgentUpdateJobs)
+		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/agent-updates/{jobID}/retry", a.retryAgentUpdateJob)
 		r.With(a.authenticateManagement).Get("/api/v1/join-bundle", a.joinBundle)
 		r.Get("/api/v1/networks", a.listNetworks)
 		r.Post("/api/v1/networks", a.createNetwork)
@@ -165,6 +185,8 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Get("/api/v1/cli/credentials", a.listCLICredentials)
 		r.With(a.authenticateManagement).Delete("/api/v1/cli/credentials/{credentialID}", a.revokeCLICredential)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.registerNode)
+		r.Post("/api/v1/networks/{networkID}/nodes/{nodeID}/agent-updates/claim", a.claimAgentUpdateJob)
+		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/agent-updates/{jobID}/status", a.reportAgentUpdateJob)
 		r.Delete("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.unregisterNode)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.putNode)
 		r.With(a.authenticateManagement).Patch("/api/v1/networks/{networkID}/nodes/{nodeID}", a.patchNode)

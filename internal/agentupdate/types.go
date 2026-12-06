@@ -1,0 +1,72 @@
+// Package agentupdate contains the versioned remote-update API and storage models.
+package agentupdate
+
+import (
+	"errors"
+	"time"
+)
+
+const APIVersion = 1
+
+var (
+	ErrNotFound = errors.New("agent update job not found")
+	ErrConflict = errors.New("agent update job conflicts with active state")
+)
+
+type Asset struct {
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+}
+
+type Release struct {
+	Tag         string    `json:"tag"`
+	PublishedAt time.Time `json:"published_at"`
+	Assets      []Asset   `json:"assets"`
+}
+
+type Catalog struct {
+	Version   int       `json:"version"`
+	LatestTag string    `json:"latest_tag,omitempty"`
+	FetchedAt time.Time `json:"fetched_at,omitzero"`
+	Stale     bool      `json:"stale"`
+	Available bool      `json:"available"`
+	Releases  []Release `json:"releases"`
+	Error     string    `json:"error,omitempty"`
+}
+
+type Job struct {
+	ID            string     `json:"id"`
+	Version       int        `json:"version"`
+	NetworkID     string     `json:"network_id"`
+	NodeID        string     `json:"node_id"`
+	ReleaseTag    string     `json:"release_tag"`
+	OS            string     `json:"os"`
+	Arch          string     `json:"arch"`
+	ArtifactSHA   string     `json:"artifact_sha256"`
+	State         string     `json:"state"`
+	RequestedBy   string     `json:"requested_by"`
+	QueuedAt      time.Time  `json:"queued_at"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	ClaimedAt     *time.Time `json:"claimed_at,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	Error         string     `json:"safe_error,omitempty"`
+	ResultVersion string     `json:"result_version,omitempty"`
+}
+
+type CreateJobsRequest struct {
+	Version    int      `json:"version"`
+	ReleaseTag string   `json:"release_tag"`
+	NodeIDs    []string `json:"node_ids"`
+}
+
+type AgentProof struct {
+	Version       int       `json:"version"`
+	OccurredAt    time.Time `json:"occurred_at"`
+	Nonce         string    `json:"nonce"`
+	State         string    `json:"state,omitempty"`
+	Error         string    `json:"error,omitempty"`
+	ResultVersion string    `json:"result_version,omitempty"`
+	Signature     string    `json:"signature"`
+}

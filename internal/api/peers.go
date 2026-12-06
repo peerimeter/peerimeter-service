@@ -71,6 +71,11 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			peers[id] = withDisplayName(peers[id], name)
 		}
 	}
+	for id, value := range peers {
+		registration, ok := decodeAgentUpdateRegistration(value)
+		managed := ok && a.activeManagedRegistration(r, networkID, registration)
+		peers[id] = withManagedEligibility(value, managed)
+	}
 	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
 		encoded, err := json.Marshal(peers)
 		if err == nil {
@@ -86,6 +91,31 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		Version int                        `json:"version"`
 		Peers   map[string]json.RawMessage `json:"peers"`
 	}{Version: 1, Peers: peers})
+}
+
+func withManagedEligibility(raw json.RawMessage, managed bool) json.RawMessage {
+	var registration map[string]json.RawMessage
+	if json.Unmarshal(raw, &registration) != nil || registration == nil {
+		return raw
+	}
+	encoded, err := json.Marshal(managed)
+	if err != nil {
+		return raw
+	}
+	registration["managed"] = encoded
+	var updateSupported bool
+	_ = json.Unmarshal(registration["agent_update_supported"], &updateSupported)
+	encoded, err = json.Marshal(updateSupported)
+	if err != nil {
+		return raw
+	}
+	registration["agent_update_supported"] = encoded
+	delete(registration, "cli_device_id")
+	updated, err := json.Marshal(registration)
+	if err != nil {
+		return raw
+	}
+	return updated
 }
 
 func withDisplayName(raw json.RawMessage, name string) json.RawMessage {

@@ -777,6 +777,20 @@ func TestValidRegistration(t *testing.T) {
 		}()},
 		{name: "invalid endpoint", registration: func() nodeRegistration { r := valid; r.PublicEndpoint = "10.0.0.1:0"; return r }()},
 		{name: "invalid listen port", registration: func() nodeRegistration { r := valid; r.ListenPort = 0; return r }()},
+		{name: "unknown safe architecture is accepted", registration: func() nodeRegistration { r := valid; r.Arch = "riscv64"; return r }(), want: true},
+		{name: "unsafe architecture is rejected", registration: func() nodeRegistration { r := valid; r.Arch = "amd64/evil"; return r }()},
+		{name: "safe runtime details", registration: func() nodeRegistration {
+			r := valid
+			r.Arch = "arm64"
+			r.WireGuardEngine = "userspace"
+			r.WireGuardBackend = "linux-wireguard-go"
+			r.STUNSocket = "shared-wireguard-socket"
+			r.TermuxAppVersion = "0.10.2"
+			r.AuthType = "enrollment_token"
+			return r
+		}(), want: true},
+		{name: "unknown auth type rejected", registration: func() nodeRegistration { r := valid; r.AuthType = "bearer"; return r }()},
+		{name: "credential device ID requires CLI auth type", registration: func() nodeRegistration { r := valid; r.CLIDeviceID = strings.Repeat("a", 43); return r }()},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
