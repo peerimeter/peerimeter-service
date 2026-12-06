@@ -2,6 +2,8 @@ package postgresstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,10 +63,14 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	networkIDs, _ := json.Marshal([]string{networkID})
-	if err := store.db.Create(&cliCredentialRow{ID: credentialID, DeviceID: deviceID, Username: "operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
+	credentialHash := func(id string) string {
+		digest := sha256.Sum256([]byte(id))
+		return hex.EncodeToString(digest[:])
+	}
+	if err := store.db.Create(&cliCredentialRow{ID: credentialID, DeviceID: deviceID, TokenHash: credentialHash(credentialID), Username: "operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.Create(&cliCredentialRow{ID: secondCredentialID, DeviceID: deviceID, Username: "other-operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
+	if err := store.db.Create(&cliCredentialRow{ID: secondCredentialID, DeviceID: deviceID, TokenHash: credentialHash(secondCredentialID), Username: "other-operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
