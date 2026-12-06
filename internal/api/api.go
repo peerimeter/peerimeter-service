@@ -81,6 +81,7 @@ type CLIIdentityStore interface {
 type AgentUpdateStore interface {
 	CreateAgentUpdateJobs(context.Context, []agentupdate.Job) error
 	ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error)
+	GetAgentUpdateJob(context.Context, string, string) (agentupdate.Job, error)
 	ClaimAgentUpdateJob(context.Context, string, string, time.Time) (agentupdate.Job, error)
 	UpdateAgentUpdateJob(context.Context, string, string, string, string, string, string, time.Time) (agentupdate.Job, error)
 	RetryAgentUpdateJob(context.Context, string, string, string, time.Time, time.Time) (agentupdate.Job, error)

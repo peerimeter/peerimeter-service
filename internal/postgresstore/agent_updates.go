@@ -85,6 +85,17 @@ func (s *Store) ListAgentUpdateJobs(ctx context.Context, networkID string, limit
 	return jobs, nil
 }
 
+func (s *Store) GetAgentUpdateJob(ctx context.Context, networkID, jobID string) (agentupdate.Job, error) {
+	var row agentUpdateJobRow
+	if err := s.db.WithContext(ctx).Where("network_id = ? AND id = ?", networkID, jobID).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return agentupdate.Job{}, agentupdate.ErrNotFound
+		}
+		return agentupdate.Job{}, err
+	}
+	return row.job(), nil
+}
+
 func (s *Store) ClaimAgentUpdateJob(ctx context.Context, networkID, nodeID string, now time.Time) (agentupdate.Job, error) {
 	var claimed agentUpdateJobRow
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -140,6 +151,20 @@ func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, job
 				return agentupdate.ErrNotFound
 			}
 			return err
+		}
+		if current.State == state {
+			currentError, currentResultVersion := "", ""
+			if current.Error != nil {
+				currentError = *current.Error
+			}
+			if current.ResultVersion != nil {
+				currentResultVersion = *current.ResultVersion
+			}
+			if currentError != safeError || currentResultVersion != resultVersion {
+				return agentupdate.ErrConflict
+			}
+			updated = current
+			return nil
 		}
 		if !validJobTransition(current.State, state) {
 			return agentupdate.ErrConflict
@@ -233,9 +258,6 @@ func isUniqueViolation(err error) bool {
 }
 
 func validJobTransition(current, next string) bool {
-	if current == next {
-		return true
-	}
 	transitions := map[string][]string{
 		"downloading": {"verifying", "failed"},
 		"verifying":   {"installing", "failed"},

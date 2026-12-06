@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -27,6 +28,7 @@ var stableAgentTag = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 
 type releaseCatalogCache struct {
 	mu        sync.Mutex
+	refresh   singleflight.Group
 	client    *http.Client
 	endpoint  string
 	cacheTTL  time.Duration
@@ -42,26 +44,65 @@ func newReleaseCatalogCache() *releaseCatalogCache {
 }
 
 func (cache *releaseCatalogCache) get(ctx context.Context, now time.Time) agentupdate.Catalog {
+	if catalog, fresh := cache.cachedCatalog(now); fresh {
+		return catalog
+	}
+	refreshResult := cache.refresh.DoChan("refresh", func() (any, error) {
+		if catalog, fresh := cache.cachedCatalog(now); fresh {
+			return catalog, nil
+		}
+		refreshCtx, cancel := context.WithTimeout(context.Background(), agentReleaseTimeout)
+		defer cancel()
+		catalog, err := cache.fetch(refreshCtx, now)
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if err == nil {
+			cache.catalog, cache.fetchedAt = catalog, now
+			return catalog, nil
+		}
+		if cache.catalog.Available {
+			stale := cache.catalog
+			stale.Stale = true
+			stale.Error = "release catalog refresh failed; showing cached releases"
+			return stale, nil
+		}
+		return unavailableAgentReleaseCatalog(), nil
+	})
+	select {
+	case <-ctx.Done():
+		return cache.staleCatalog("release catalog refresh is still in progress; showing cached releases")
+	case result := <-refreshResult:
+		if catalog, ok := result.Val.(agentupdate.Catalog); ok {
+			return catalog
+		}
+		return unavailableAgentReleaseCatalog()
+	}
+}
+
+func (cache *releaseCatalogCache) cachedCatalog(now time.Time) (agentupdate.Catalog, bool) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.catalog.Available && now.Sub(cache.fetchedAt) < cache.cacheTTL {
-		catalog := cache.catalog
-		catalog.Stale = false
-		return catalog
+	if !cache.catalog.Available || now.Sub(cache.fetchedAt) >= cache.cacheTTL {
+		return agentupdate.Catalog{}, false
 	}
-	refreshCtx, cancel := context.WithTimeout(ctx, agentReleaseTimeout)
-	defer cancel()
-	catalog, err := cache.fetch(refreshCtx, now)
-	if err == nil {
-		cache.catalog, cache.fetchedAt = catalog, now
-		return catalog
-	}
+	catalog := cache.catalog
+	catalog.Stale = false
+	return catalog, true
+}
+
+func (cache *releaseCatalogCache) staleCatalog(message string) agentupdate.Catalog {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	if cache.catalog.Available {
 		stale := cache.catalog
 		stale.Stale = true
-		stale.Error = "release catalog refresh failed; showing cached releases"
+		stale.Error = message
 		return stale
 	}
+	return unavailableAgentReleaseCatalog()
+}
+
+func unavailableAgentReleaseCatalog() agentupdate.Catalog {
 	return agentupdate.Catalog{Version: agentupdate.APIVersion, Stale: true, Available: false, Releases: []agentupdate.Release{}, Error: "release catalog is unavailable"}
 }
 

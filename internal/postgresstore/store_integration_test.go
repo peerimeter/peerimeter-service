@@ -14,6 +14,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
+	"gorm.io/datatypes"
 )
 
 func TestCLICredentialLockKey(t *testing.T) {
@@ -66,6 +67,10 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{queued}); err != nil {
 		t.Fatal(err)
 	}
+	loaded, err := store.GetAgentUpdateJob(ctx, networkID, queued.ID)
+	if err != nil || loaded.ID != queued.ID {
+		t.Fatalf("direct update job lookup = %#v, err=%v", loaded, err)
+	}
 	if err := store.RevokeCLICredential(ctx, credentialID, "operator", now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +93,70 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	var expiryAudits int64
 	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", expired.ID, "expired").Count(&expiryAudits).Error; err != nil || expiryAudits != 1 {
 		t.Fatalf("expiry audit count = %d, err=%v", expiryAudits, err)
+	}
+}
+
+func TestPostgresAgentUpdateLifecycleAndNonceReplay(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	networkID := fmt.Sprintf("update-life-%d", now.UnixNano())
+	nodeID := "node-lifecycle"
+	if err := store.CreateNetwork(ctx, networkID, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Update lifecycle test","cidr":"10.254.0.0/24"}`, networkID))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", networkID) })
+	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: "lifecycle-key", Document: datatypes.JSON(`{"auth_type":"enrollment_token"}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := agentupdate.Job{
+		ID: "job-lifecycle-000000000000000001", NetworkID: networkID, NodeID: nodeID,
+		ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test",
+		State: "queued", RequestedBy: "operator", QueuedAt: now, ExpiresAt: now.Add(time.Hour), UpdatedAt: now,
+	}
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{job}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimAgentUpdateJob(ctx, networkID, nodeID, now.Add(time.Second))
+	if err != nil || claimed.State != "downloading" {
+		t.Fatalf("claim = %#v, err=%v", claimed, err)
+	}
+	for index, state := range []string{"verifying", "installing", "restarting", "succeeded"} {
+		resultVersion := ""
+		if state == "succeeded" {
+			resultVersion = job.ReleaseTag
+		}
+		updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, state, "", resultVersion, now.Add(time.Duration(index+2)*time.Second))
+		if err != nil || updated.State != state {
+			t.Fatalf("report %q = %#v, err=%v", state, updated, err)
+		}
+	}
+	updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, "succeeded", "", job.ReleaseTag, now.Add(10*time.Second))
+	if err != nil || updated.State != "succeeded" {
+		t.Fatalf("identical terminal report = %#v, err=%v", updated, err)
+	}
+	if _, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, "failed", "update_failed", "", now.Add(11*time.Second)); !errors.Is(err, agentupdate.ErrConflict) {
+		t.Fatalf("terminal transition error = %v, want ErrConflict", err)
+	}
+	var succeededAudits int64
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", job.ID, "succeeded").Count(&succeededAudits).Error; err != nil || succeededAudits != 1 {
+		t.Fatalf("succeeded audit count = %d, err=%v", succeededAudits, err)
+	}
+	used, err := store.ConsumeAgentUpdateProofNonce(ctx, networkID, nodeID, "lifecycle-nonce-000000000001", now)
+	if err != nil || !used {
+		t.Fatalf("first nonce use = %t, err=%v", used, err)
+	}
+	used, err = store.ConsumeAgentUpdateProofNonce(ctx, networkID, nodeID, "lifecycle-nonce-000000000001", now.Add(time.Second))
+	if err != nil || used {
+		t.Fatalf("replayed nonce use = %t, err=%v", used, err)
 	}
 }
 
