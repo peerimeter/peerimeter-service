@@ -232,6 +232,60 @@ func TestPostgresAgentUpdateLifecycleAndNonceReplay(t *testing.T) {
 	}
 }
 
+func TestPostgresAgentUpdateRetryAndUnregisterUseConsistentLockOrder(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	networkID := fmt.Sprintf("retry-lock-%d", now.UnixNano())
+	nodeID := "node-retry-lock"
+	if err := store.CreateNetwork(ctx, networkID, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Retry lock test","cidr":"10.252.0.0/24"}`, networkID))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", networkID) })
+	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: nodeID, PublicKey: "retry-lock-key", Document: datatypes.JSON(`{"auth_type":"enrollment_token"}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := agentupdate.Job{
+		ID: fmt.Sprintf("job-retry-lock-%d", now.UnixNano()), NetworkID: networkID, NodeID: nodeID,
+		ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test",
+		State: "failed", RequestedBy: "operator", QueuedAt: now, ExpiresAt: now.Add(time.Hour), UpdatedAt: now,
+	}
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{job}); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		_, err := store.RetryAgentUpdateJob(ctx, networkID, job.ID, "operator", now.Add(time.Second), now.Add(30*24*time.Hour))
+		results <- err
+	}()
+	go func() {
+		<-start
+		results <- store.DeleteNode(ctx, networkID, nodeID)
+	}()
+	close(start)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != nil && !errors.Is(err, agentupdate.ErrNotFound) {
+				t.Fatalf("concurrent retry/unregister error = %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("concurrent retry/unregister did not finish: %v", ctx.Err())
+		}
+	}
+}
+
 func TestPostgresPersistenceAndConcurrentRegistration(t *testing.T) {
 	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
 	if dsn == "" {

@@ -220,11 +220,11 @@ func TestCLICredentialLookupBudgetIsIndependentPerCredential(t *testing.T) {
 		tokenHash := hashCLISecret(credential)
 		api.registerCLICredentialHash(tokenHash, now)
 		for attempt := 0; attempt < cliCredentialLookupLimit; attempt++ {
-			if known, allowed := api.allowCLICredentialLookup(tokenHash, "192.0.2.1", now); !known || !allowed {
+			if known, allowed := api.allowCLICredentialLookup(context.Background(), tokenHash, "192.0.2.1", now); !known || !allowed {
 				t.Fatalf("credential %d lookup %d was unexpectedly blocked", i, attempt+1)
 			}
 		}
-		if known, allowed := api.allowCLICredentialLookup(tokenHash, "192.0.2.1", now); !known || allowed {
+		if known, allowed := api.allowCLICredentialLookup(context.Background(), tokenHash, "192.0.2.1", now); !known || allowed {
 			t.Fatalf("credential %d exceeded its independent lookup budget", i)
 		}
 	}
@@ -289,7 +289,7 @@ func TestExpiredCredentialBudgetsAreReclaimedForNewCredentials(t *testing.T) {
 	}
 	newHash := hashCLISecret("newly-issued-credential")
 	api.registerCLICredentialHash(newHash, now)
-	if known, allowed := api.allowCLICredentialLookup(newHash, "192.0.2.9", now); !known || !allowed {
+	if known, allowed := api.allowCLICredentialLookup(context.Background(), newHash, "192.0.2.9", now); !known || !allowed {
 		t.Fatalf("new credential after expired entries = known %t, allowed %t", known, allowed)
 	}
 	if len(api.cliCredentialAuthKeys) > cliCredentialKnownLimit {
@@ -310,7 +310,7 @@ func TestCredentialHashRestorationRecoversAfterAddressBudgetExhaustion(t *testin
 		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
 		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
 	}
-	api.restoreCLICredentialHashes()
+	api.restoreCLICredentialHashes(context.Background())
 	address := rateLimitAddress("198.51.100.10:12345")
 	for i := 0; i < cliCredentialLookupLimit; i++ {
 		if !api.allowCLIAttempt(api.cliCredentialLookupIPs, address, time.Now(), cliCredentialLookupLimit) {
@@ -341,7 +341,7 @@ func TestValidCredentialIsPromotedAfterAuthenticationWhenRestoreFails(t *testing
 		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
 		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
 	}
-	api.restoreCLICredentialHashes()
+	api.restoreCLICredentialHashes(context.Background())
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
 	request = withNetworkID(request, "network-a")
 	request.RemoteAddr = "198.51.100.11:12345"
@@ -357,6 +357,43 @@ func TestValidCredentialIsPromotedAfterAuthenticationWhenRestoreFails(t *testing
 	}
 	if !api.validBearerTokenRequest(request) {
 		t.Fatal("successfully authenticated credential was not promoted to its independent budget")
+	}
+}
+
+func TestCredentialRestoreUsesRequestCancellation(t *testing.T) {
+	store := &cliAuthAPIStore{restoreStarted: make(chan struct{})}
+	api := &API{
+		key: "admin-key", store: store,
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
+	}
+	address := rateLimitAddress("198.51.100.12:12345")
+	for i := 0; i < cliCredentialLookupLimit; i++ {
+		if !api.allowCLIAttempt(api.cliCredentialLookupIPs, address, time.Now(), cliCredentialLookupLimit) {
+			t.Fatalf("failed to exhaust lookup budget at attempt %d", i+1)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil).WithContext(ctx)
+	request = withNetworkID(request, "network-a")
+	request.RemoteAddr = "198.51.100.12:12345"
+	request.Header.Set("Authorization", "Bearer pmcli_unknown")
+	finished := make(chan struct{})
+	go func() {
+		api.validBearerTokenRequest(request)
+		close(finished)
+	}()
+	select {
+	case <-store.restoreStarted:
+		cancel()
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("credential hash restoration did not start")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("credential hash restoration continued after request cancellation")
 	}
 }
 
@@ -572,6 +609,7 @@ type cliAuthAPIStore struct {
 	credentialAuthLookups       int
 	activeCredentialTokenHashes []string
 	tokenHashRestoreErr         error
+	restoreStarted              chan struct{}
 }
 
 func (s *cliAuthAPIStore) ListNetworks(context.Context) (map[string]json.RawMessage, error) {
@@ -643,7 +681,12 @@ func (s *cliAuthAPIStore) AuthenticateCLICredential(_ context.Context, tokenHash
 	return tokenHash == s.tokenHash && containsNetwork(s.credential.NetworkIDs, networkID), nil
 }
 
-func (s *cliAuthAPIStore) ActiveCLICredentialTokenHashes(_ context.Context, _ int) ([]string, error) {
+func (s *cliAuthAPIStore) ActiveCLICredentialTokenHashes(ctx context.Context, _ int) ([]string, error) {
+	if s.restoreStarted != nil {
+		close(s.restoreStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return s.activeCredentialTokenHashes, s.tokenHashRestoreErr
 }
 

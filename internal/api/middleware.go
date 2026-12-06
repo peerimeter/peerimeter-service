@@ -98,7 +98,7 @@ func (a *API) validBearerTokenRequest(r *http.Request) bool {
 		return false
 	}
 	tokenHash := hashCLISecret(provided)
-	knownCredential, allowed := a.allowCLICredentialLookup(tokenHash, a.clientAddress(r), time.Now())
+	knownCredential, allowed := a.allowCLICredentialLookup(r.Context(), tokenHash, a.clientAddress(r), time.Now())
 	if !allowed {
 		return false
 	}
