@@ -128,7 +128,7 @@ func TestAgentUpdateProofRequiresNodeSignatureAndFreshNonce(t *testing.T) {
 
 func TestManagedProjectionKeepsUnsupportedRuntimeManagedAndFailsClosed(t *testing.T) {
 	registration, err := json.Marshal(map[string]any{
-		"auth_type": "enrollment_token", "revocation_key": "valid-proof-key",
+		"auth_type": "cli_credential", "cli_device_id": "device-private", "revocation_key": "valid-proof-key",
 		"os": "android", "arch": "riscv64", "agent_update_supported": false,
 	})
 	if err != nil {
@@ -161,7 +161,7 @@ func TestAgentUpdateProofRejectsCredentialBoundToAnotherNode(t *testing.T) {
 	}
 	registration, err := json.Marshal(updateRegistration{
 		Version: "v1.2.0", AuthType: "cli_credential", DeviceID: "device-a",
-		RevocationKey: base64.StdEncoding.EncodeToString(publicKey), OS: "linux", Arch: "amd64",
+		RevocationKey: base64.StdEncoding.EncodeToString(publicKey), OS: "linux", Arch: "amd64", AgentUpdateSupported: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +174,13 @@ func TestAgentUpdateProofRejectsCredentialBoundToAnotherNode(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer pmcli_token")
 	if api.verifyAgentUpdateProof(request, "network-a", "node-a", "", "claim", proof) {
 		t.Fatal("credential bound to another CLI device was accepted")
+	}
+	store.deviceID = "device-a"
+	proof.Nonce = strings.Repeat("d", 22)
+	proof.OccurredAt = time.Now().UTC()
+	proof.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, agentUpdateProofMessage(http.MethodPost, "network-a", "node-a", "", "claim", proof)))
+	if !api.verifyAgentUpdateProof(request, "network-a", "node-a", "", "claim", proof) {
+		t.Fatal("matching CLI device credential was rejected")
 	}
 }
 
@@ -233,7 +240,7 @@ func (store *agentUpdateProofStore) ClaimAgentUpdateJob(context.Context, string,
 	return agentupdate.Job{}, agentupdate.ErrNotFound
 }
 
-func (store *agentUpdateProofStore) UpdateAgentUpdateJob(context.Context, string, string, string, string, string, string, time.Time) (agentupdate.Job, error) {
+func (store *agentUpdateProofStore) UpdateAgentUpdateJob(context.Context, string, string, string, int, string, string, string, time.Time) (agentupdate.Job, error) {
 	return agentupdate.Job{}, nil
 }
 

@@ -71,9 +71,19 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			peers[id] = withDisplayName(peers[id], name)
 		}
 	}
+	activeCLIDeviceIDs := map[string]bool{}
+	if identityStore, ok := a.store.(CLIPeerEligibilityStore); ok {
+		var lookupErr error
+		activeCLIDeviceIDs, lookupErr = identityStore.ActiveCLIDeviceIDs(r.Context(), networkID)
+		if lookupErr != nil {
+			a.logger.WarnContext(r.Context(), "load active CLI devices for peer eligibility", "network_id", networkID, "error", lookupErr)
+			activeCLIDeviceIDs = nil
+		}
+	}
 	for id, value := range peers {
 		registration, ok := decodeAgentUpdateRegistration(value)
-		managed := ok && a.activeManagedRegistration(r, networkID, registration)
+		managed := ok && registration.eligible && (registration.AuthType == "enrollment_token" ||
+			(registration.AuthType == "cli_credential" && activeCLIDeviceIDs[registration.DeviceID]))
 		peers[id] = withManagedEligibility(value, managed)
 	}
 	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {

@@ -1,0 +1,89 @@
+package api
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestPeerListBatchesCLIEligibilityAndKeepsEnrollmentIndependent(t *testing.T) {
+	publicKey := make([]byte, ed25519.PublicKeySize)
+	publicKey[0] = 1
+	cliPeer, _ := json.Marshal(map[string]string{
+		"auth_type": "cli_credential", "cli_device_id": "cli-device",
+		"revocation_key": base64.StdEncoding.EncodeToString(publicKey),
+	})
+	enrollmentPeer, _ := json.Marshal(map[string]string{
+		"auth_type": "enrollment_token", "revocation_key": base64.StdEncoding.EncodeToString(publicKey),
+	})
+	store := &peerManagedTestStore{
+		nodes:  map[string]json.RawMessage{"node-cli": cliPeer, "node-enrollment": enrollmentPeer},
+		active: map[string]bool{"cli-device": true}, lookupErr: errors.New("test lookup failure"),
+	}
+	handler := New(Options{Key: "test-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("peer list status = %d: %s", response.Code, response.Body)
+	}
+	if store.lookups != 1 {
+		t.Fatalf("active-device lookup calls = %d, want one", store.lookups)
+	}
+	var body struct {
+		Peers map[string]map[string]any `json:"peers"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Peers["node-cli"]["managed"] != false || body.Peers["node-enrollment"]["managed"] != true {
+		t.Fatalf("managed peer projections = %#v", body.Peers)
+	}
+	if _, exposed := body.Peers["node-cli"]["cli_device_id"]; exposed {
+		t.Fatal("peer response exposed cli_device_id")
+	}
+	store.lookupErr = nil
+	store.lookups = 0
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || store.lookups != 1 {
+		t.Fatalf("peer list with active lookup status=%d calls=%d: %s", response.Code, store.lookups, response.Body)
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Peers["node-cli"]["managed"] != true || body.Peers["node-enrollment"]["managed"] != true {
+		t.Fatalf("active credential eligibility was not projected: %#v", body.Peers)
+	}
+}
+
+type peerManagedTestStore struct {
+	ConfigStore
+	nodes     map[string]json.RawMessage
+	active    map[string]bool
+	lookupErr error
+	lookups   int
+}
+
+func (s *peerManagedTestStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
+	return s.nodes, nil
+}
+
+func (s *peerManagedTestStore) ListNodeNames(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+
+func (s *peerManagedTestStore) ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error) {
+	s.lookups++
+	return s.active, s.lookupErr
+}

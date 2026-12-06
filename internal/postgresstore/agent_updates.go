@@ -3,6 +3,7 @@ package postgresstore
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -46,7 +47,22 @@ func (agentUpdateAuditRow) TableName() string { return "agent_update_job_audit" 
 
 func (s *Store) CreateAgentUpdateJobs(ctx context.Context, jobs []agentupdate.Job) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		lockOrder := append([]agentupdate.Job(nil), jobs...)
+		sort.Slice(lockOrder, func(i, j int) bool {
+			if lockOrder[i].NetworkID != lockOrder[j].NetworkID {
+				return lockOrder[i].NetworkID < lockOrder[j].NetworkID
+			}
+			return lockOrder[i].NodeID < lockOrder[j].NodeID
+		})
+		for _, job := range lockOrder {
+			if err := lockAgentUpdateNode(tx, job.NetworkID, job.NodeID); err != nil {
+				return err
+			}
+		}
 		for _, job := range jobs {
+			if err := expireAgentUpdateJobs(tx, "network_id = ? AND node_id = ?", []any{job.NetworkID, job.NodeID}, job.QueuedAt); err != nil {
+				return err
+			}
 			row := agentUpdateJobRow{
 				ID: job.ID, NetworkID: job.NetworkID, NodeID: job.NodeID, ReleaseTag: job.ReleaseTag,
 				OS: job.OS, Arch: job.Arch, ArtifactSHA: job.ArtifactSHA, State: job.State,
@@ -98,6 +114,7 @@ func (s *Store) GetAgentUpdateJob(ctx context.Context, networkID, jobID string) 
 
 func (s *Store) ClaimAgentUpdateJob(ctx context.Context, networkID, nodeID string, now time.Time) (agentupdate.Job, error) {
 	var claimed agentUpdateJobRow
+	found := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := expireAgentUpdateJobs(tx, "network_id = ? AND node_id = ?", []any{networkID, nodeID}, now); err != nil {
 			return err
@@ -107,7 +124,14 @@ func (s *Store) ClaimAgentUpdateJob(ctx context.Context, networkID, nodeID strin
 			Where("network_id = ? AND node_id = ? AND state IN ('queued', 'waiting_for_agent') AND expires_at > ?", networkID, nodeID, now).
 			Order("queued_at ASC").First(&candidate).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return agentupdate.ErrNotFound
+			// A prior claim may have committed even if its response was lost.
+			if err := tx.Where("network_id = ? AND node_id = ? AND state = 'downloading'", networkID, nodeID).Order("claimed_at DESC").First(&candidate).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			claimed, found = candidate, true
+			return appendAgentUpdateAudit(tx, candidate.job(), candidate.NodeID, "claim_recovered", now)
 		}
 		if err != nil {
 			return err
@@ -119,10 +143,14 @@ func (s *Store) ClaimAgentUpdateJob(ctx context.Context, networkID, nodeID strin
 		}
 		candidate.State, candidate.ClaimedAt, candidate.UpdatedAt = "downloading", &claimedAt, now
 		claimed = candidate
+		found = true
 		return appendAgentUpdateAudit(tx, candidate.job(), candidate.NodeID, "claimed", now)
 	})
 	if err != nil {
 		return agentupdate.Job{}, err
+	}
+	if !found {
+		return agentupdate.Job{}, agentupdate.ErrNotFound
 	}
 	return claimed.job(), nil
 }
@@ -142,7 +170,7 @@ func expireAgentUpdateJobs(tx *gorm.DB, scope string, args []any, now time.Time)
 	return nil
 }
 
-func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, jobID, state, safeError, resultVersion string, now time.Time) (agentupdate.Job, error) {
+func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, jobID string, attempt int, state, safeError, resultVersion string, now time.Time) (agentupdate.Job, error) {
 	var updated agentUpdateJobRow
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current agentUpdateJobRow
@@ -152,6 +180,12 @@ func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, job
 			}
 			return err
 		}
+		if current.Attempt != attempt {
+			return agentupdate.ErrConflict
+		}
+		if state == "succeeded" && resultVersion != current.ReleaseTag {
+			return agentupdate.ErrConflict
+		}
 		if current.State == state {
 			currentError, currentResultVersion := "", ""
 			if current.Error != nil {
@@ -160,16 +194,13 @@ func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, job
 			if current.ResultVersion != nil {
 				currentResultVersion = *current.ResultVersion
 			}
-			if currentError != safeError || currentResultVersion != resultVersion {
+			if currentError != safeError || (resultVersion != "" && currentResultVersion != resultVersion) {
 				return agentupdate.ErrConflict
 			}
 			updated = current
 			return nil
 		}
 		if !validJobTransition(current.State, state) {
-			return agentupdate.ErrConflict
-		}
-		if state == "succeeded" && resultVersion != current.ReleaseTag {
 			return agentupdate.ErrConflict
 		}
 		updates := map[string]any{"state": state, "updated_at": now}
@@ -212,7 +243,17 @@ func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor
 			}
 			return err
 		}
+		if err := lockAgentUpdateNode(tx, current.NetworkID, current.NodeID); err != nil {
+			return err
+		}
 		if current.State != "failed" && current.State != "expired" {
+			return agentupdate.ErrConflict
+		}
+		var newer int64
+		if err := tx.Model(&agentUpdateJobRow{}).Where("network_id = ? AND node_id = ? AND id <> ? AND queued_at >= ?", current.NetworkID, current.NodeID, current.ID, current.QueuedAt).Count(&newer).Error; err != nil {
+			return err
+		}
+		if newer > 0 {
 			return agentupdate.ErrConflict
 		}
 		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(map[string]any{
@@ -277,7 +318,7 @@ func (row agentUpdateJobRow) job() agentupdate.Job {
 		ID: row.ID, Version: agentupdate.APIVersion, NetworkID: row.NetworkID, NodeID: row.NodeID,
 		ReleaseTag: row.ReleaseTag, OS: row.OS, Arch: row.Arch, ArtifactSHA: row.ArtifactSHA,
 		State: row.State, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
-		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt,
+		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt, Attempt: row.Attempt,
 	}
 	if row.Error != nil {
 		job.Error = *row.Error
@@ -286,4 +327,14 @@ func (row agentUpdateJobRow) job() agentupdate.Job {
 		job.ResultVersion = *row.ResultVersion
 	}
 	return job
+}
+
+func lockAgentUpdateNode(tx *gorm.DB, networkID, nodeID string) error {
+	var registration registrationRow
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("network_id", "node_id").
+		Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&registration).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return agentupdate.ErrNotFound
+	}
+	return err
 }

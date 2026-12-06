@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,10 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 	networkID := chi.URLParam(r, "networkID")
 	if !networking.ValidID(networkID) {
 		writeError(w, http.StatusBadRequest, "networkID is invalid")
+		return
+	}
+	store, ok := a.agentUpdateStore(w)
+	if !ok {
 		return
 	}
 	var input agentupdate.CreateJobsRequest
@@ -111,13 +116,13 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 			State: "queued", RequestedBy: actor, QueuedAt: now, ExpiresAt: now.Add(updateJobLifetime), UpdatedAt: now,
 		})
 	}
-	store, ok := a.agentUpdateStore(w)
-	if !ok {
-		return
-	}
 	if err := store.CreateAgentUpdateJobs(r.Context(), jobs); err != nil {
 		if errors.Is(err, agentupdate.ErrConflict) {
 			writeErrorCode(w, http.StatusConflict, "update_already_active", "an update is already active for one or more selected agents")
+			return
+		}
+		if errors.Is(err, agentupdate.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "one or more update targets are no longer registered")
 			return
 		}
 		a.logger.ErrorContext(r.Context(), "persist agent update jobs", "error", err)
@@ -212,16 +217,16 @@ func (a *API) claimAgentUpdateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "networkID or nodeID is invalid")
 		return
 	}
+	store, ok := a.agentUpdateStore(w)
+	if !ok {
+		return
+	}
 	var proof agentupdate.AgentProof
 	if !a.decodeJSONWithValidationError(w, r, &proof, "agent update proof is invalid") {
 		return
 	}
-	if proof.State != "" || proof.Error != "" || proof.ResultVersion != "" || !a.verifyAgentUpdateProof(r, networkID, nodeID, "", "claim", proof) {
+	if proof.Attempt != 0 || proof.State != "" || proof.Error != "" || proof.ResultVersion != "" || !a.verifyAgentUpdateProof(r, networkID, nodeID, "", "claim", proof) {
 		writeError(w, http.StatusForbidden, "agent update node proof was rejected")
-		return
-	}
-	store, ok := a.agentUpdateStore(w)
-	if !ok {
 		return
 	}
 	job, err := store.ClaimAgentUpdateJob(r.Context(), networkID, nodeID, time.Now().UTC())
@@ -243,6 +248,10 @@ func (a *API) reportAgentUpdateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "networkID, nodeID or jobID is invalid")
 		return
 	}
+	store, ok := a.agentUpdateStore(w)
+	if !ok {
+		return
+	}
 	var proof agentupdate.AgentProof
 	if !a.decodeJSONWithValidationError(w, r, &proof, "agent update status is invalid") {
 		return
@@ -251,11 +260,7 @@ func (a *API) reportAgentUpdateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "agent update status proof was rejected")
 		return
 	}
-	store, ok := a.agentUpdateStore(w)
-	if !ok {
-		return
-	}
-	job, err := store.UpdateAgentUpdateJob(r.Context(), networkID, nodeID, jobID, proof.State, proof.Error, proof.ResultVersion, time.Now().UTC())
+	job, err := store.UpdateAgentUpdateJob(r.Context(), networkID, nodeID, jobID, proof.Attempt, proof.State, proof.Error, proof.ResultVersion, time.Now().UTC())
 	if errors.Is(err, agentupdate.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "agent update job not found")
 		return
@@ -338,13 +343,13 @@ func (a *API) agentCredentialMatchesNode(r *http.Request, networkID, token strin
 
 func agentUpdateProofMessage(method, networkID, nodeID, jobID, operation string, proof agentupdate.AgentProof) []byte {
 	return []byte(strings.Join([]string{
-		"peerimeter-agent-update-v1", operation, method, networkID, nodeID, jobID,
+		"peerimeter-agent-update-v1", operation, method, networkID, nodeID, jobID, strconv.Itoa(proof.Attempt),
 		proof.State, proof.Error, proof.ResultVersion, proof.OccurredAt.UTC().Format(time.RFC3339Nano), proof.Nonce,
 	}, "\n"))
 }
 
 func validAgentUpdateReport(proof agentupdate.AgentProof) bool {
-	if proof.Version != agentupdate.APIVersion || proof.OccurredAt.IsZero() || len(proof.Error) > 64 ||
+	if proof.Version != agentupdate.APIVersion || proof.Attempt < 1 || proof.OccurredAt.IsZero() || len(proof.Error) > 64 ||
 		(proof.Error != "" && !safeUpdateErrorCode.MatchString(proof.Error)) || len(proof.ResultVersion) > 64 {
 		return false
 	}
@@ -359,10 +364,6 @@ type updateRegistration struct {
 	RevocationKey        string `json:"revocation_key"`
 	OS                   string `json:"os"`
 	Arch                 string `json:"arch"`
-	WireGuardEngine      string `json:"wireguard_engine"`
-	WireGuardBackend     string `json:"wireguard_backend"`
-	STUNSocket           string `json:"stun_socket"`
-	TermuxAppVersion     string `json:"termux_app_version"`
 	AgentUpdateSupported bool   `json:"agent_update_supported"`
 	eligible             bool
 }

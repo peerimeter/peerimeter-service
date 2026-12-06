@@ -326,8 +326,10 @@ the node's OS and architecture.
 stores and returns that document. Creating a network requires a canonical
 private IPv4 CIDR from `/8` through `/30`. The CIDR must not overlap another
 managed network. Agent registrations may include `agent_cli_version`; the
-service preserves it in registered peer documents for dashboard display. A
-non-empty `public_endpoint` must be unique among the network's other node
+service preserves it in registered peer documents for dashboard display.
+Managed update registrations include `os`, `arch`, `auth_type`, and
+`agent_update_supported`; peer responses expose `managed` and omit the private
+CLI device ID. A non-empty `public_endpoint` must be unique among the network's other node
 registrations. A collision returns HTTP `409` with
 `{"code":"public_endpoint_conflict"}` so an agent can retry endpoint
 discovery using another WireGuard listen port. PostgreSQL also enforces this

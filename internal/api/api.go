@@ -44,21 +44,21 @@ type ConfigStore interface {
 }
 
 type API struct {
-	key                  string
-	publicURL            string
-	dashboardURL         string
-	requireHTTPS         bool
-	store                ConfigStore
-	releaseCatalog       *releaseCatalogCache
-	logger               *slog.Logger
-	allowedOrigins       map[string]bool
-	auth                 *GitHubAuth
-	passwordLogin        bool
-	sessionSecret        string
-	cliExchangeMu        sync.Mutex
-	cliExchangeIPs       map[string]cliExchangeWindow
-	cliCredentialAuthIPs map[string]cliExchangeWindow
-	trustedProxyCIDRs    []netip.Prefix
+	key                   string
+	publicURL             string
+	dashboardURL          string
+	requireHTTPS          bool
+	store                 ConfigStore
+	releaseCatalog        *releaseCatalogCache
+	logger                *slog.Logger
+	allowedOrigins        map[string]bool
+	auth                  *GitHubAuth
+	passwordLogin         bool
+	sessionSecret         string
+	cliExchangeMu         sync.Mutex
+	cliExchangeIPs        map[string]cliExchangeWindow
+	cliCredentialAuthKeys map[string]cliExchangeWindow
+	trustedProxyCIDRs     []netip.Prefix
 }
 
 // CLIAuthStore persists one-time CLI authorizations and revocable credentials.
@@ -78,12 +78,16 @@ type CLIIdentityStore interface {
 	HasActiveCLIDeviceCredential(context.Context, string, string) (bool, error)
 }
 
+type CLIPeerEligibilityStore interface {
+	ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error)
+}
+
 type AgentUpdateStore interface {
 	CreateAgentUpdateJobs(context.Context, []agentupdate.Job) error
 	ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error)
 	GetAgentUpdateJob(context.Context, string, string) (agentupdate.Job, error)
 	ClaimAgentUpdateJob(context.Context, string, string, time.Time) (agentupdate.Job, error)
-	UpdateAgentUpdateJob(context.Context, string, string, string, string, string, string, time.Time) (agentupdate.Job, error)
+	UpdateAgentUpdateJob(context.Context, string, string, string, int, string, string, string, time.Time) (agentupdate.Job, error)
 	RetryAgentUpdateJob(context.Context, string, string, string, time.Time, time.Time) (agentupdate.Job, error)
 	ConsumeAgentUpdateProofNonce(context.Context, string, string, string, time.Time) (bool, error)
 }
@@ -128,7 +132,7 @@ func NewWithAuth(options Options) http.Handler {
 	if dashboardURL == "" {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {
