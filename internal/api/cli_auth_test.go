@@ -6,17 +6,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
+	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
 
 func TestValidLoopbackCallback(t *testing.T) {
@@ -178,6 +181,47 @@ func TestInvalidCLICredentialsAreRateLimitedBeforeStoreLookup(t *testing.T) {
 	}
 	if store.credentialAuthLookups != cliCredentialLookupLimit {
 		t.Fatalf("credential store lookups = %d, want rate limit %d", store.credentialAuthLookups, cliCredentialLookupLimit)
+	}
+}
+
+func TestCLICredentialLookupBudgetIsIndependentPerCredential(t *testing.T) {
+	api := &API{cliCredentialAuthKeys: make(map[string]cliExchangeWindow)}
+	now := time.Now()
+	for i := 0; i < cliCredentialLookupLimit+1; i++ {
+		credential := fmt.Sprintf("credential-%d", i)
+		if !api.allowCLICredentialLookup(hashCLISecret(credential), now) {
+			t.Fatalf("credential %d shared a lookup budget with another credential", i)
+		}
+	}
+}
+
+func TestEnrollmentTokenRegistrationRejectsCLIOnlyBearer(t *testing.T) {
+	fileStore, err := configstore.Open(filepath.Join(t.TempDir(), "config.json"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileStore.Close()
+	if err := fileStore.CreateNetwork(context.Background(), "net-a", json.RawMessage(`{"version":1,"id":"net-a","name":"Network A","cidr":"10.20.0.0/24"}`)); err != nil {
+		t.Fatal(err)
+	}
+	store := &cliAuthAPIStore{ConfigStore: fileStore, tokenHash: hashCLISecret("pmcli_test")}
+	store.credential = cliauth.Credential{NetworkIDs: []string{"net-a"}}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	publicKey := make([]byte, 32)
+	publicKey[0] = 1
+	registration, _ := json.Marshal(nodeRegistration{
+		Version: 1, PublicKey: base64.StdEncoding.EncodeToString(publicKey), ListenPort: 51820,
+		PrimaryInterface: "eth0", LocalAddresses: []string{"10.20.0.10/24"}, AuthType: "enrollment_token",
+	})
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-a/nodes/node-a/registration", strings.NewReader(string(registration)))
+	request.Header.Set("Authorization", "Bearer pmcli_test")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("CLI bearer with enrollment-token auth_type status = %d, want 403: %s", response.Code, response.Body)
+	}
+	if _, err := store.GetRegistration(context.Background(), "net-a", "node-a"); err == nil {
+		t.Fatal("mismatched bearer registered a managed node")
 	}
 }
 

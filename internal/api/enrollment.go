@@ -54,6 +54,13 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, http.StatusBadRequest, "node registration is invalid", issue)
 		return
 	}
+	if registration.AuthType == "enrollment_token" {
+		provided, hasToken := bearerToken(r)
+		if !hasToken || !constantTimeEqual(provided, networkToken(a.key, networkID)) {
+			writeError(w, http.StatusForbidden, "enrollment token does not match the declared managed identity")
+			return
+		}
+	}
 	if registration.CLIDeviceID != "" {
 		identityStore, ok := a.store.(CLIIdentityStore)
 		provided, hasToken := bearerToken(r)
@@ -176,10 +183,6 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	if registration.Arch != "" && !safeRuntimeIdentifier.MatchString(registration.Arch) {
 		return validationIssue{code: "invalid_arch", field: "arch"}
 	}
-	if !validRuntimeLabel(registration.WireGuardEngine, []string{"kernel", "userspace", "unknown"}) ||
-		!validRuntimeLabel(registration.WireGuardBackend, nil) || !validRuntimeLabel(registration.STUNSocket, nil) {
-		return validationIssue{code: "invalid_runtime_description", field: "wireguard_engine"}
-	}
 	if registration.CLIDeviceID != "" && !validCLIDeviceID(registration.CLIDeviceID) {
 		return validationIssue{code: "invalid_cli_device_id", field: "cli_device_id"}
 	}
@@ -190,9 +193,6 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 		(registration.AuthType != "cli_credential" && registration.CLIDeviceID != "") {
 		return validationIssue{code: "invalid_managed_identity", field: "cli_device_id"}
 	}
-	if !validRuntimeValue(registration.TermuxAppVersion, 64) {
-		return validationIssue{code: "invalid_termux_app_version", field: "termux_app_version"}
-	}
 	if registration.MTU != 0 && (registration.MTU < 576 || registration.MTU > 65535) {
 		return validationIssue{code: "invalid_mtu", field: "mtu"}
 	}
@@ -200,36 +200,6 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 		return validationIssue{code: "invalid_keepalive", field: "keepalive"}
 	}
 	return validationIssue{}
-}
-
-func validRuntimeValue(value string, maxLength int) bool {
-	if len(value) > maxLength || strings.ContainsAny(value, "\r\n\x00") {
-		return false
-	}
-	return true
-}
-
-func validRuntimeLabel(value string, allowed []string) bool {
-	if value == "" {
-		return true
-	}
-	if len(allowed) > 0 {
-		for _, candidate := range allowed {
-			if value == candidate {
-				return true
-			}
-		}
-		return false
-	}
-	if len(value) > 64 || value[0] == '-' || value[len(value)-1] == '-' {
-		return false
-	}
-	for _, char := range value {
-		if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func validCLIDeviceID(value string) bool {
@@ -320,14 +290,10 @@ type nodeRegistration struct {
 	EndpointCandidate    *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
 	OS                   string                              `json:"os,omitempty"`
 	Arch                 string                              `json:"arch,omitempty"`
-	WireGuardEngine      string                              `json:"wireguard_engine,omitempty"`
-	WireGuardBackend     string                              `json:"wireguard_backend,omitempty"`
-	STUNSocket           string                              `json:"stun_socket,omitempty"`
 	MTU                  int                                 `json:"mtu,omitempty"`
 	KeepAlive            *int                                `json:"keepalive,omitempty"`
 	IPv6                 *nodeIPv6Status                     `json:"ipv6,omitempty"`
 	HostsFileManaged     *bool                               `json:"hosts_file_managed,omitempty"`
-	TermuxAppVersion     string                              `json:"termux_app_version,omitempty"`
 	AgentUpdateSupported bool                                `json:"agent_update_supported"`
 }
 

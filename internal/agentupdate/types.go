@@ -53,6 +53,7 @@ type Job struct {
 	UpdatedAt     time.Time  `json:"updated_at"`
 	Error         string     `json:"safe_error,omitempty"`
 	ResultVersion string     `json:"result_version,omitempty"`
+	Attempt       int        `json:"attempt"`
 }
 
 type CreateJobsRequest struct {
@@ -68,5 +69,6 @@ type AgentProof struct {
 	State         string    `json:"state,omitempty"`
 	Error         string    `json:"error,omitempty"`
 	ResultVersion string    `json:"result_version,omitempty"`
+	Attempt       int       `json:"attempt,omitempty"`
 	Signature     string    `json:"signature"`
 }

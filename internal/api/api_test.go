@@ -779,13 +779,9 @@ func TestValidRegistration(t *testing.T) {
 		{name: "invalid listen port", registration: func() nodeRegistration { r := valid; r.ListenPort = 0; return r }()},
 		{name: "unknown safe architecture is accepted", registration: func() nodeRegistration { r := valid; r.Arch = "riscv64"; return r }(), want: true},
 		{name: "unsafe architecture is rejected", registration: func() nodeRegistration { r := valid; r.Arch = "amd64/evil"; return r }()},
-		{name: "safe runtime details", registration: func() nodeRegistration {
+		{name: "managed update metadata", registration: func() nodeRegistration {
 			r := valid
 			r.Arch = "arm64"
-			r.WireGuardEngine = "userspace"
-			r.WireGuardBackend = "linux-wireguard-go"
-			r.STUNSocket = "shared-wireguard-socket"
-			r.TermuxAppVersion = "0.10.2"
 			r.AuthType = "enrollment_token"
 			return r
 		}(), want: true},
@@ -949,6 +945,32 @@ func TestRejectInvalidJSONAndNonHTTPSJoinURL(t *testing.T) {
 	handler.ServeHTTP(res, req)
 	if res.Code != http.StatusServiceUnavailable {
 		t.Fatalf("join bundle status = %d, want 503", res.Code)
+	}
+}
+
+func TestAgentUpdateJobOperationsRequirePostgresStorage(t *testing.T) {
+	handler := newTestAPI(t, "https://service.example")
+	validJobID := strings.Repeat("a", 32)
+	requests := []struct {
+		method string
+		path   string
+		body   string
+		token  string
+	}{
+		{method: http.MethodPost, path: "/api/v1/networks/net-a/agent-updates", body: `{}`, token: "test-static-key"},
+		{method: http.MethodGet, path: "/api/v1/networks/net-a/agent-updates", token: "test-static-key"},
+		{method: http.MethodPost, path: "/api/v1/networks/net-a/agent-updates/" + validJobID + "/retry", token: "test-static-key"},
+		{method: http.MethodPost, path: "/api/v1/networks/net-a/nodes/node-a/agent-updates/claim", body: `{}`, token: networkToken("test-static-key", "net-a")},
+		{method: http.MethodPut, path: "/api/v1/networks/net-a/nodes/node-a/agent-updates/" + validJobID + "/status", body: `{}`, token: networkToken("test-static-key", "net-a")},
+	}
+	for _, test := range requests {
+		request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
+		request.Header.Set("Authorization", "Bearer "+test.token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s status = %d, want 503: %s", test.method, test.path, response.Code, response.Body)
+		}
 	}
 }
 

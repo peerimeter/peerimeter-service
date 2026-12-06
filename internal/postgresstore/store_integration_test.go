@@ -51,6 +51,7 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	nodeID := "node-a"
 	deviceID := fmt.Sprintf("device-%d", now.UnixNano())
 	credentialID := fmt.Sprintf("credential-%d", now.UnixNano())
+	secondCredentialID := fmt.Sprintf("credential-second-%d", now.UnixNano())
 	if err := store.CreateNetwork(ctx, networkID, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Update test","cidr":"10.253.0.0/24"}`, networkID))); err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +64,12 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	if err := store.db.Create(&cliCredentialRow{ID: credentialID, DeviceID: deviceID, Username: "operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := store.db.Create(&cliCredentialRow{ID: secondCredentialID, DeviceID: deviceID, Username: "other-operator", NetworkIDs: networkIDs, CreatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		store.db.Exec("DELETE FROM cli_credentials WHERE id IN ?", []string{credentialID, secondCredentialID})
+	})
 	queued := agentupdate.Job{ID: "job-revocation-0000000000000001", NetworkID: networkID, NodeID: nodeID, ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test", State: "queued", RequestedBy: "operator", QueuedAt: now, ExpiresAt: now.Add(time.Hour), UpdatedAt: now}
 	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{queued}); err != nil {
 		t.Fatal(err)
@@ -75,24 +82,60 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs, err := store.ListAgentUpdateJobs(ctx, networkID, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].State != "queued" {
+		t.Fatalf("job with another active credential = %#v, err=%v", jobs, err)
+	}
+	if err := store.RevokeCLICredential(ctx, secondCredentialID, "other-operator", now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err = store.ListAgentUpdateJobs(ctx, networkID, 10)
 	if err != nil || len(jobs) != 1 || jobs[0].State != "failed" || jobs[0].Error != "credential_revoked" {
 		t.Fatalf("revoked update job = %#v, err=%v", jobs, err)
 	}
 	var revokeAudits int64
-	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", queued.ID, "credential_revoked").Count(&revokeAudits).Error; err != nil || revokeAudits != 1 {
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("network_id = ? AND job_id = ? AND action = ?", networkID, queued.ID, "credential_revoked").Count(&revokeAudits).Error; err != nil || revokeAudits != 1 {
 		t.Fatalf("credential revocation audit count = %d, err=%v", revokeAudits, err)
 	}
 	expired := agentupdate.Job{ID: "job-expired-00000000000000000001", NetworkID: networkID, NodeID: nodeID, ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test", State: "queued", RequestedBy: "operator", QueuedAt: now.Add(time.Second), ExpiresAt: now.Add(-time.Second), UpdatedAt: now}
-	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{expired}); err != nil {
+	queuedReplacement := expired
+	queuedReplacement.ID = "job-replacement-0000000000000001"
+	queuedReplacement.QueuedAt = now.Add(2 * time.Second)
+	queuedReplacement.ExpiresAt = now.Add(time.Hour)
+	queuedReplacement.UpdatedAt = queuedReplacement.QueuedAt
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{expired, queuedReplacement}); err != nil {
 		t.Fatal(err)
 	}
 	jobs, err = store.ListAgentUpdateJobs(ctx, networkID, 10)
-	if err != nil || len(jobs) != 2 || jobs[0].State != "expired" {
-		t.Fatalf("expired update job = %#v, err=%v", jobs, err)
+	if err != nil || len(jobs) != 3 || jobs[0].State != "queued" || jobs[1].State != "expired" {
+		t.Fatalf("expired and replacement update jobs = %#v, err=%v", jobs, err)
 	}
 	var expiryAudits int64
-	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", expired.ID, "expired").Count(&expiryAudits).Error; err != nil || expiryAudits != 1 {
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("network_id = ? AND job_id = ? AND action = ?", networkID, expired.ID, "expired").Count(&expiryAudits).Error; err != nil || expiryAudits != 1 {
 		t.Fatalf("expiry audit count = %d, err=%v", expiryAudits, err)
+	}
+	claimTime := now.Add(3 * time.Hour)
+	if _, err := store.ClaimAgentUpdateJob(ctx, networkID, nodeID, claimTime); !errors.Is(err, agentupdate.ErrNotFound) {
+		t.Fatalf("claim with no eligible job error = %v, want ErrNotFound", err)
+	}
+	var afterClaim agentUpdateJobRow
+	if err := store.db.Where("network_id = ? AND id = ?", networkID, queuedReplacement.ID).First(&afterClaim).Error; err != nil || afterClaim.State != "expired" {
+		t.Fatalf("claim expiry did not commit: state=%q err=%v", afterClaim.State, err)
+	}
+	var claimExpiryAudits int64
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("network_id = ? AND job_id = ? AND action = ?", networkID, queuedReplacement.ID, "expired").Count(&claimExpiryAudits).Error; err != nil || claimExpiryAudits != 1 {
+		t.Fatalf("claim expiry audit count = %d, err=%v", claimExpiryAudits, err)
+	}
+	olderFailed := agentupdate.Job{ID: "job-older-failed-00000000001", NetworkID: networkID, NodeID: nodeID, ReleaseTag: "v1.2.0", OS: "linux", Arch: "amd64", ArtifactSHA: "sha256:test", State: "failed", RequestedBy: "operator", QueuedAt: now.Add(4 * time.Hour), ExpiresAt: now.Add(5 * time.Hour), UpdatedAt: now.Add(4 * time.Hour)}
+	newerCompleted := olderFailed
+	newerCompleted.ID = "job-newer-completed-00000001"
+	newerCompleted.State = "succeeded"
+	newerCompleted.QueuedAt = now.Add(4*time.Hour + time.Second)
+	newerCompleted.UpdatedAt = newerCompleted.QueuedAt
+	if err := store.CreateAgentUpdateJobs(ctx, []agentupdate.Job{olderFailed, newerCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RetryAgentUpdateJob(ctx, networkID, olderFailed.ID, "operator", now.Add(6*time.Hour), now.Add(30*24*time.Hour)); !errors.Is(err, agentupdate.ErrConflict) {
+		t.Fatalf("retry superseded by newer job error = %v, want ErrConflict", err)
 	}
 }
 
@@ -126,28 +169,44 @@ func TestPostgresAgentUpdateLifecycleAndNonceReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	claimed, err := store.ClaimAgentUpdateJob(ctx, networkID, nodeID, now.Add(time.Second))
-	if err != nil || claimed.State != "downloading" {
+	if err != nil || claimed.State != "downloading" || claimed.Attempt != 1 {
 		t.Fatalf("claim = %#v, err=%v", claimed, err)
+	}
+	recovered, err := store.ClaimAgentUpdateJob(ctx, networkID, nodeID, now.Add(1500*time.Millisecond))
+	if err != nil || recovered.ID != claimed.ID || recovered.State != "downloading" || recovered.Attempt != claimed.Attempt {
+		t.Fatalf("repeat claim did not recover the claimed job: %#v, err=%v", recovered, err)
+	}
+	if _, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, 2, "failed", "stale_attempt", "", now.Add(1500*time.Millisecond)); !errors.Is(err, agentupdate.ErrConflict) {
+		t.Fatalf("stale attempt report error = %v, want ErrConflict", err)
 	}
 	for index, state := range []string{"verifying", "installing", "restarting", "succeeded"} {
 		resultVersion := ""
-		if state == "succeeded" {
+		if state == "installing" || state == "succeeded" {
 			resultVersion = job.ReleaseTag
 		}
-		updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, state, "", resultVersion, now.Add(time.Duration(index+2)*time.Second))
+		updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, 1, state, "", resultVersion, now.Add(time.Duration(index+2)*time.Second))
 		if err != nil || updated.State != state {
 			t.Fatalf("report %q = %#v, err=%v", state, updated, err)
 		}
+		if state == "restarting" && updated.ResultVersion != job.ReleaseTag {
+			t.Fatalf("omitted result version did not preserve prior value: %#v", updated)
+		}
+		if state == "restarting" {
+			duplicate, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, 1, "restarting", "", "", now.Add(9*time.Second))
+			if err != nil || duplicate.State != "restarting" || duplicate.ResultVersion != job.ReleaseTag {
+				t.Fatalf("idempotent restarting report with omitted result version = %#v, err=%v", duplicate, err)
+			}
+		}
 	}
-	updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, "succeeded", "", job.ReleaseTag, now.Add(10*time.Second))
+	updated, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, 1, "succeeded", "", job.ReleaseTag, now.Add(10*time.Second))
 	if err != nil || updated.State != "succeeded" {
 		t.Fatalf("identical terminal report = %#v, err=%v", updated, err)
 	}
-	if _, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, "failed", "update_failed", "", now.Add(11*time.Second)); !errors.Is(err, agentupdate.ErrConflict) {
+	if _, err := store.UpdateAgentUpdateJob(ctx, networkID, nodeID, job.ID, 1, "failed", "update_failed", "", now.Add(11*time.Second)); !errors.Is(err, agentupdate.ErrConflict) {
 		t.Fatalf("terminal transition error = %v, want ErrConflict", err)
 	}
 	var succeededAudits int64
-	if err := store.db.Model(&agentUpdateAuditRow{}).Where("job_id = ? AND action = ?", job.ID, "succeeded").Count(&succeededAudits).Error; err != nil || succeededAudits != 1 {
+	if err := store.db.Model(&agentUpdateAuditRow{}).Where("network_id = ? AND job_id = ? AND action = ?", networkID, job.ID, "succeeded").Count(&succeededAudits).Error; err != nil || succeededAudits != 1 {
 		t.Fatalf("succeeded audit count = %d, err=%v", succeededAudits, err)
 	}
 	used, err := store.ConsumeAgentUpdateProofNonce(ctx, networkID, nodeID, "lifecycle-nonce-000000000001", now)

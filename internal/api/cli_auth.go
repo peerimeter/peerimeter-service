@@ -26,7 +26,7 @@ const (
 	cliCredentialPrefix       = "pmcli_"
 	cliExchangeWindowLength   = time.Minute
 	cliExchangeAttemptLimit   = 12
-	cliCredentialLookupLimit  = 600 // Allow multi-network bursts while bounding unauthenticated database lookups.
+	cliCredentialLookupLimit  = 600 // Per-credential budget bounds repeated unauthenticated database lookups without sharing a NAT-wide bucket.
 	cliExchangeMaxIPEntries   = 4096
 	cliExchangeOverflowKey    = "__cli_auth_rate_limit_overflow__"
 	cliCredentialNetworkLimit = 64
@@ -300,28 +300,27 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) allowCLIAuthAttempt(remoteAddr string, now time.Time) bool {
-	return a.allowCLIAttempt(a.cliExchangeIPs, remoteAddr, now, cliExchangeAttemptLimit)
+	return a.allowCLIAttempt(a.cliExchangeIPs, rateLimitAddress(remoteAddr), now, cliExchangeAttemptLimit)
 }
 
-func (a *API) allowCLICredentialLookup(remoteAddr string, now time.Time) bool {
-	return a.allowCLIAttempt(a.cliCredentialAuthIPs, remoteAddr, now, cliCredentialLookupLimit)
+func (a *API) allowCLICredentialLookup(tokenHash string, now time.Time) bool {
+	return a.allowCLIAttempt(a.cliCredentialAuthKeys, tokenHash, now, cliCredentialLookupLimit)
 }
 
-func (a *API) allowCLIAttempt(windows map[string]cliExchangeWindow, remoteAddr string, now time.Time, limit int) bool {
-	remoteAddr = rateLimitAddress(remoteAddr)
+func (a *API) allowCLIAttempt(windows map[string]cliExchangeWindow, rateLimitKey string, now time.Time, limit int) bool {
 	a.cliExchangeMu.Lock()
 	defer a.cliExchangeMu.Unlock()
-	window, ok := windows[remoteAddr]
+	window, ok := windows[rateLimitKey]
 	if !ok {
 		if len(windows) >= cliExchangeMaxIPEntries-1 {
-			for address, entry := range windows {
+			for key, entry := range windows {
 				if now.Sub(entry.startedAt) >= cliExchangeWindowLength {
-					delete(windows, address)
+					delete(windows, key)
 				}
 			}
 			if len(windows) >= cliExchangeMaxIPEntries-1 {
-				remoteAddr = cliExchangeOverflowKey
-				window, ok = windows[remoteAddr]
+				rateLimitKey = cliExchangeOverflowKey
+				window, ok = windows[rateLimitKey]
 			}
 		}
 	}
@@ -329,11 +328,11 @@ func (a *API) allowCLIAttempt(windows map[string]cliExchangeWindow, remoteAddr s
 		window = cliExchangeWindow{startedAt: now}
 	}
 	if window.attempts >= limit {
-		windows[remoteAddr] = window
+		windows[rateLimitKey] = window
 		return false
 	}
 	window.attempts++
-	windows[remoteAddr] = window
+	windows[rateLimitKey] = window
 	return true
 }
 

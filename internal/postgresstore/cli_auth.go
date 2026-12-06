@@ -227,6 +227,12 @@ func (s *Store) RevokeCLICredential(ctx context.Context, id, username string, no
 			AND registrations.document ->> 'cli_device_id' = ?
 			AND registrations.document ->> 'auth_type' = 'cli_credential'
 			AND jobs.network_id IN ?
+			AND NOT EXISTS (
+				SELECT 1 FROM cli_credentials active
+				WHERE active.device_id = registrations.document ->> 'cli_device_id'
+				AND active.revoked_at IS NULL
+				AND active.network_ids @> jsonb_build_array(jobs.network_id)
+			)
 			AND jobs.state IN ('queued', 'waiting_for_agent', 'downloading', 'verifying', 'installing', 'restarting')
 			RETURNING jobs.*`, now, credential.DeviceID, networkIDs).Scan(&canceled).Error; err != nil {
 			return err
@@ -298,4 +304,23 @@ func (s *Store) HasActiveCLIDeviceCredential(ctx context.Context, networkID, dev
 		Where("device_id = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", deviceID, string(scope)).
 		Count(&count).Error
 	return count > 0, err
+}
+
+func (s *Store) ActiveCLIDeviceIDs(ctx context.Context, networkID string) (map[string]bool, error) {
+	scope, err := json.Marshal([]string{networkID})
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		DeviceID string
+	}
+	if err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).Distinct("device_id").
+		Where("revoked_at IS NULL AND network_ids @> ?::jsonb", string(scope)).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	active := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		active[row.DeviceID] = true
+	}
+	return active, nil
 }
