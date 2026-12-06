@@ -33,6 +33,9 @@ type endpointRecoveryOffer struct {
 	StartsAt          time.Time `json:"starts_at"`
 	EndsAt            time.Time `json:"ends_at"`
 	PreviousAttemptID string    `json:"previous_attempt_id,omitempty"`
+	DelayedAttemptID  string    `json:"delayed_attempt_id,omitempty"`
+	CompletedAt       time.Time `json:"previous_completed_at,omitzero"`
+	DelayedEndpoint   string    `json:"delayed_endpoint,omitempty"`
 }
 
 func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
@@ -87,12 +90,25 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 	responseNow := time.Now().UTC()
 	observedEndpoints = peerObservedEndpoints(nodeID, nodes, healthReports, responseNow)
 	offers = activeRecoveryOffers(networkID, nodeID, nodes, observedEndpoints, responseNow)
-	delivered := make([]endpointaudit.Event, 0, len(offers))
 	livePeers := make(map[string]bool, len(offers))
 	for _, offer := range offers {
 		if offer.PeerEndpoint != "" {
 			livePeers[offer.PeerID] = true
 		}
+	}
+	var history []endpointRecoveryOffer
+	if r.URL.Query().Get("history") == "1" {
+		for _, hint := range a.previousRecoveryOffers(r.Context(), networkID, nodeID, nodes, responseNow) {
+			if hint.DelayedAttemptID != "" {
+				offers = slices.DeleteFunc(offers, func(offer endpointRecoveryOffer) bool { return offer.PeerID == hint.PeerID })
+				history = append(history, hint)
+			} else if !livePeers[hint.PeerID] {
+				history = append(history, hint)
+			}
+		}
+	}
+	delivered := make([]endpointaudit.Event, 0, len(offers))
+	for _, offer := range offers {
 		delivered = append(delivered, endpointaudit.Event{
 			Version: 1, Kind: "attempt_delivered", Origin: "service", NetworkID: networkID,
 			NodeID: nodeID, PeerID: offer.PeerID, OccurredAt: responseNow, AttemptID: offer.AttemptID,
@@ -101,14 +117,6 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	a.recordAudit(r.Context(), networkID, delivered...)
-	var history []endpointRecoveryOffer
-	if r.URL.Query().Get("history") == "1" {
-		for _, hint := range a.previousRecoveryOffers(r.Context(), networkID, nodeID, nodes, responseNow) {
-			if !livePeers[hint.PeerID] {
-				history = append(history, hint)
-			}
-		}
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, struct {
 		Version int                     `json:"version"`
@@ -143,6 +151,44 @@ func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID stri
 			AttemptID:         endpointaudit.StableID("revalidation", networkID, nodeID, path.AttemptID, now.Format(time.RFC3339Nano)),
 			PreviousAttemptID: path.AttemptID, PeerID: path.PeerID, OwnRevision: path.Revision, PeerRevision: path.PeerRevision,
 			PeerEndpoint: path.Endpoint, StartsAt: now, EndsAt: now.Add(20 * time.Second),
+		})
+	}
+	retryStore, ok := a.store.(interface {
+		PreviouslyUnverified(context.Context, string, string, time.Time) ([]endpointaudit.Event, error)
+	})
+	if !ok {
+		return offers
+	}
+	unverified, err := retryStore.PreviouslyUnverified(ctx, networkID, nodeID, now.Add(-24*time.Hour))
+	if err != nil {
+		a.logger.WarnContext(ctx, "read previous unverified endpoint recovery", "network_id", networkID, "error", err)
+		return offers
+	}
+	for _, attempt := range unverified {
+		if attempt.AttemptID == "" || attempt.PeerID == "" || attempt.Endpoint == "" ||
+			attempt.OccurredAt.IsZero() {
+			continue
+		}
+		owner, peer := registrations[nodeID], registrations[attempt.PeerID]
+		if owner.PublicKey == "" || peer.PublicKey == "" || attempt.NodeKeyID != endpointaudit.StableID(owner.PublicKey) ||
+			attempt.PeerKeyID != endpointaudit.StableID(peer.PublicKey) || attempt.Revision == "" || attempt.PeerRevision == "" {
+			continue
+		}
+		selfCandidate, peerCandidate := readEndpointCandidate(nodes[nodeID]), readEndpointCandidate(nodes[attempt.PeerID])
+		if selfCandidate.Revision != attempt.Revision || peerCandidate.Revision != attempt.PeerRevision ||
+			!validObservedEndpoint(attempt.Endpoint) {
+			continue
+		}
+		newAttemptID := endpointaudit.StableID("recovery-retry", networkID, nodeID, attempt.PeerID, attempt.AttemptID)
+		startsAt := attempt.OccurredAt.Add(time.Minute)
+		if startsAt.Before(now) {
+			startsAt = now
+		}
+		offers = append(offers, endpointRecoveryOffer{
+			AttemptID: newAttemptID, PreviousAttemptID: attempt.AttemptID, DelayedAttemptID: attempt.AttemptID,
+			PeerID: attempt.PeerID, OwnRevision: attempt.Revision, PeerRevision: attempt.PeerRevision,
+			PeerEndpoint: attempt.Endpoint, DelayedEndpoint: attempt.Endpoint, CompletedAt: attempt.OccurredAt,
+			StartsAt: startsAt, EndsAt: startsAt.Add(20 * time.Second),
 		})
 	}
 	return offers
