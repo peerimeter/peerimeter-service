@@ -169,6 +169,18 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 		"endpoint_revision": firstRevision, "peer_endpoint_revision": peerNode.Candidate.Revision,
 		"result": "unverified", "endpoint": "198.51.100.8:62350",
 		"node_public_key": key(1), "peer_public_key": key(2),
+	}, map[string]any{
+		"event_id": endpointaudit.StableID("newer-invalid-key-report"), "occurred_at": completedAt.Add(time.Second),
+		"peer_node_id": "b", "kind": "peer_verification_reported", "attempt_id": endpointaudit.StableID("newer-invalid-key-attempt"),
+		"endpoint_revision": firstRevision, "peer_endpoint_revision": peerNode.Candidate.Revision,
+		"result": "unverified", "endpoint": "198.51.100.8:62350",
+		"node_public_key": key(3), "peer_public_key": key(2),
+	}, map[string]any{
+		"event_id": endpointaudit.StableID("newer-missing-attempt-report"), "occurred_at": completedAt.Add(2 * time.Second),
+		"peer_node_id": "b", "kind": "peer_verification_reported",
+		"endpoint_revision": firstRevision, "peer_endpoint_revision": peerNode.Candidate.Revision,
+		"result": "unverified", "endpoint": "198.51.100.8:62350",
+		"node_public_key": key(1), "peer_public_key": key(2),
 	}}}, http.StatusNoContent)
 	history = call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
 	var retryPlan struct {
@@ -202,6 +214,12 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 		"peer_node_id": "b", "kind": "attempt_retry_requested", "attempt_id": retryOffer.AttemptID,
 		"previous_attempt_id": attemptID, "endpoint_revision": firstRevision,
 		"peer_endpoint_revision": peerNode.Candidate.Revision,
+	}, map[string]any{
+		"event_id": endpointaudit.StableID("unverified-retry-result-without-link"), "occurred_at": time.Now().UTC(),
+		"peer_node_id": "b", "kind": "peer_verification_reported", "attempt_id": retryOffer.AttemptID,
+		"endpoint_revision": firstRevision, "peer_endpoint_revision": peerNode.Candidate.Revision,
+		"result": "unverified", "endpoint": "198.51.100.8:62350",
+		"node_public_key": key(1), "peer_public_key": key(2),
 	}}}, http.StatusNoContent)
 	history = call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
 	if bytes.Contains(history, []byte(`"delayed_attempt_id":"`+attemptID+`"`)) {

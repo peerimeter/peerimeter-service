@@ -154,24 +154,25 @@ func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID stri
 		})
 	}
 	retryStore, ok := a.store.(interface {
-		PreviouslyUnverified(context.Context, string, string, time.Time) ([]endpointaudit.Event, error)
+		PreviouslyUnverified(context.Context, string, string, time.Time, endpointaudit.RecoveryFilter) ([]endpointaudit.Event, error)
 	})
 	if !ok {
 		return offers
 	}
-	unverified, err := retryStore.PreviouslyUnverified(ctx, networkID, nodeID, now.Add(-24*time.Hour))
+	filter := recoveryPeerFilter(nodeID, nodes, registrations)
+	unverified, err := retryStore.PreviouslyUnverified(ctx, networkID, nodeID, now.Add(-24*time.Hour), filter)
 	if err != nil {
 		a.logger.WarnContext(ctx, "read previous unverified endpoint recovery", "network_id", networkID, "error", err)
 		return offers
 	}
 	for _, attempt := range unverified {
 		if attempt.AttemptID == "" || attempt.PeerID == "" || attempt.Endpoint == "" ||
-			attempt.OccurredAt.IsZero() {
+			attempt.OccurredAt.IsZero() || attempt.OccurredAt.Before(now.Add(-24*time.Hour)) {
 			continue
 		}
 		owner, peer := registrations[nodeID], registrations[attempt.PeerID]
 		if owner.PublicKey == "" || peer.PublicKey == "" || attempt.NodeKeyID != endpointaudit.StableID(owner.PublicKey) ||
-			attempt.PeerKeyID != endpointaudit.StableID(peer.PublicKey) || attempt.Revision == "" || attempt.PeerRevision == "" {
+			attempt.PeerKeyID != endpointaudit.StableID(peer.PublicKey) {
 			continue
 		}
 		selfCandidate, peerCandidate := readEndpointCandidate(nodes[nodeID]), readEndpointCandidate(nodes[attempt.PeerID])
@@ -192,6 +193,25 @@ func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID stri
 		})
 	}
 	return offers
+}
+
+func recoveryPeerFilter(nodeID string, nodes map[string]json.RawMessage, registrations map[string]healthRegistration) endpointaudit.RecoveryFilter {
+	owner := registrations[nodeID]
+	filter := endpointaudit.RecoveryFilter{
+		NodeKeyID: endpointaudit.StableID(owner.PublicKey),
+		Peers:     make(map[string]endpointaudit.RecoveryPeerFilter, len(registrations)),
+	}
+	ownerRevision := readEndpointCandidate(nodes[nodeID]).Revision
+	for peerID, peer := range registrations {
+		if peerID == nodeID || peer.PublicKey == "" {
+			continue
+		}
+		filter.Peers[peerID] = endpointaudit.RecoveryPeerFilter{
+			PeerKeyID: endpointaudit.StableID(peer.PublicKey), EndpointRevision: ownerRevision,
+			PeerRevision: readEndpointCandidate(nodes[peerID]).Revision,
+		}
+	}
+	return filter
 }
 
 type peerEndpointObservation struct {

@@ -20,7 +20,7 @@ func (store retryHistoryStore) PreviouslyVerified(context.Context, string, strin
 	return store.verified, nil
 }
 
-func (store retryHistoryStore) PreviouslyUnverified(context.Context, string, string, time.Time) ([]endpointaudit.Event, error) {
+func (store retryHistoryStore) PreviouslyUnverified(context.Context, string, string, time.Time, endpointaudit.RecoveryFilter) ([]endpointaudit.Event, error) {
 	return store.unverified, nil
 }
 
@@ -93,6 +93,42 @@ func TestPreviousRecoveryOffersRejectStaleEndpointRevisions(t *testing.T) {
 	api := &API{store: &retryHistoryStore{unverified: []endpointaudit.Event{attempt}}}
 	if offers := api.previousRecoveryOffers(context.Background(), "network", "owner", nodes, now); len(offers) != 0 {
 		t.Fatalf("stale endpoint revision received retry offer: %+v", offers)
+	}
+}
+
+func TestPreviousRecoveryOffersAllowOneSidedCandidateRevision(t *testing.T) {
+	now := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	ownerKey, peerKey := testWireGuardKey(1), testWireGuardKey(2)
+	nodes := map[string]json.RawMessage{
+		"owner": recoveryRegistration(ownerKey, "", now.Add(-time.Hour)),
+		"peer":  recoveryRegistration(peerKey, "peer-revision", now.Add(-time.Hour)),
+	}
+	attempt := endpointaudit.Event{
+		AttemptID: "0123456789abcdef0123456789abcdef", PeerID: "peer", Revision: "",
+		PeerRevision: "peer-revision", NodeKeyID: endpointaudit.StableID(ownerKey), PeerKeyID: endpointaudit.StableID(peerKey),
+		Endpoint: "8.8.8.8:51820", OccurredAt: now.Add(-time.Minute), Result: "unverified",
+	}
+	api := &API{store: &retryHistoryStore{unverified: []endpointaudit.Event{attempt}}}
+	if offers := api.previousRecoveryOffers(context.Background(), "network", "owner", nodes, now); len(offers) != 1 {
+		t.Fatalf("one-sided candidate retry offers = %d, want 1", len(offers))
+	}
+}
+
+func TestPreviousRecoveryOffersRejectOldCompletion(t *testing.T) {
+	now := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	ownerKey, peerKey := testWireGuardKey(1), testWireGuardKey(2)
+	nodes := map[string]json.RawMessage{
+		"owner": recoveryRegistration(ownerKey, "owner-revision", now.Add(-48*time.Hour)),
+		"peer":  recoveryRegistration(peerKey, "peer-revision", now.Add(-48*time.Hour)),
+	}
+	attempt := endpointaudit.Event{
+		AttemptID: "0123456789abcdef0123456789abcdef", PeerID: "peer", Revision: "owner-revision",
+		PeerRevision: "peer-revision", NodeKeyID: endpointaudit.StableID(ownerKey), PeerKeyID: endpointaudit.StableID(peerKey),
+		Endpoint: "8.8.8.8:51820", OccurredAt: now.Add(-24*time.Hour - time.Second), Result: "unverified",
+	}
+	api := &API{store: &retryHistoryStore{unverified: []endpointaudit.Event{attempt}}}
+	if offers := api.previousRecoveryOffers(context.Background(), "network", "owner", nodes, now); len(offers) != 0 {
+		t.Fatalf("old completion received retry offer: %+v", offers)
 	}
 }
 

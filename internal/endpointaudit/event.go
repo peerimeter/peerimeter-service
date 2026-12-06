@@ -65,6 +65,17 @@ type Event struct {
 	PeerKeyID         string    `json:"peer_key_id,omitempty"`
 }
 
+type RecoveryPeerFilter struct {
+	PeerKeyID        string `json:"peer_key_id"`
+	EndpointRevision string `json:"endpoint_revision"`
+	PeerRevision     string `json:"peer_endpoint_revision"`
+}
+
+type RecoveryFilter struct {
+	NodeKeyID string                        `json:"node_key_id"`
+	Peers     map[string]RecoveryPeerFilter `json:"peers"`
+}
+
 type Query struct {
 	NetworkID, NodeID, PeerID string
 	From, To                  time.Time
