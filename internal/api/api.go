@@ -145,7 +145,7 @@ func NewWithAuth(options Options) http.Handler {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
 	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
-	a.restoreCLICredentialHashes()
+	a.restoreCLICredentialHashes(context.Background())
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
 		if a.auth == nil {

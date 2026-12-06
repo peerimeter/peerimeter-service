@@ -310,7 +310,7 @@ func (a *API) allowCLIAuthAttempt(remoteAddr string, now time.Time) bool {
 	return a.allowCLIAttempt(a.cliExchangeIPs, rateLimitAddress(remoteAddr), now, cliExchangeAttemptLimit)
 }
 
-func (a *API) allowCLICredentialLookup(tokenHash, remoteAddr string, now time.Time) (bool, bool) {
+func (a *API) allowCLICredentialLookup(ctx context.Context, tokenHash, remoteAddr string, now time.Time) (bool, bool) {
 	a.cliExchangeMu.Lock()
 	_, known := a.cliKnownCredentialHashes[tokenHash]
 	if known {
@@ -342,12 +342,12 @@ func (a *API) allowCLICredentialLookup(tokenHash, remoteAddr string, now time.Ti
 	if a.allowCLIAttempt(a.cliCredentialLookupIPs, rateLimitAddress(remoteAddr), now, cliCredentialLookupLimit) {
 		return false, true
 	}
-	a.restoreCLICredentialHashes()
+	a.restoreCLICredentialHashes(ctx)
 	a.cliExchangeMu.Lock()
 	_, restored := a.cliKnownCredentialHashes[tokenHash]
 	a.cliExchangeMu.Unlock()
 	if restored {
-		return a.allowCLICredentialLookup(tokenHash, remoteAddr, now)
+		return a.allowCLICredentialLookup(ctx, tokenHash, remoteAddr, now)
 	}
 	return false, false
 }
@@ -396,7 +396,7 @@ func (a *API) addCLICredentialHash(tokenHash string, now time.Time, attempts int
 	}
 }
 
-func (a *API) restoreCLICredentialHashes() {
+func (a *API) restoreCLICredentialHashes(parent context.Context) {
 	store, ok := a.store.(CLICredentialHashStore)
 	if !ok {
 		a.cliExchangeMu.Lock()
@@ -412,7 +412,7 @@ func (a *API) restoreCLICredentialHashes() {
 	}
 	a.cliCredentialRestoreAt = now
 	a.cliExchangeMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	hashes, err := store.ActiveCLICredentialTokenHashes(ctx, cliCredentialKnownLimit)
 	if err != nil {
