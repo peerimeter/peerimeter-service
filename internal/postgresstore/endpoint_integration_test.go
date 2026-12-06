@@ -151,6 +151,62 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	if !bytes.Contains(history, []byte(`"peer_endpoint":"198.51.100.8:62350"`)) {
 		t.Fatalf("verified path unavailable for startup revalidation: %s", history)
 	}
+	b["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.4:42000", "wireguard_endpoint": "198.51.100.4:51820", "source": "wireguard_socket_stun", "observed_at": time.Now().UTC()}
+	response = call(http.MethodPut, "/nodes/b/registration", b, http.StatusOK)
+	var peerNode struct {
+		Candidate struct {
+			Revision string `json:"revision"`
+		} `json:"endpoint_candidate"`
+	}
+	if err := json.Unmarshal(response, &peerNode); err != nil || peerNode.Candidate.Revision == "" {
+		t.Fatalf("peer endpoint candidate missing revision: %s", response)
+	}
+	attemptID := endpointaudit.StableID("unverified-recovery-attempt")
+	completedAt := time.Now().UTC().Add(-65 * time.Second)
+	call(http.MethodPut, "/nodes/a/audit-events", map[string]any{"version": 1, "events": []any{map[string]any{
+		"event_id": endpointaudit.StableID("unverified-recovery-report"), "occurred_at": completedAt,
+		"peer_node_id": "b", "kind": "peer_verification_reported", "attempt_id": attemptID,
+		"endpoint_revision": firstRevision, "peer_endpoint_revision": peerNode.Candidate.Revision,
+		"result": "unverified", "endpoint": "198.51.100.8:62350",
+		"node_public_key": key(1), "peer_public_key": key(2),
+	}}}, http.StatusNoContent)
+	history = call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
+	var retryPlan struct {
+		History []struct {
+			AttemptID         string    `json:"attempt_id"`
+			PreviousAttemptID string    `json:"previous_attempt_id"`
+			DelayedAttemptID  string    `json:"delayed_attempt_id"`
+			CompletedAt       time.Time `json:"previous_completed_at"`
+			DelayedEndpoint   string    `json:"delayed_endpoint"`
+		} `json:"revalidation_offers"`
+	}
+	if err := json.Unmarshal(history, &retryPlan); err != nil {
+		t.Fatal(err)
+	}
+	var retryOffer struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	for _, offer := range retryPlan.History {
+		if offer.DelayedAttemptID == attemptID {
+			if offer.AttemptID == attemptID || offer.PreviousAttemptID != attemptID || !offer.CompletedAt.Equal(completedAt) || offer.DelayedEndpoint != "198.51.100.8:62350" {
+				t.Fatalf("retry offer lost original attempt evidence: %+v", offer)
+			}
+			retryOffer.AttemptID = offer.AttemptID
+		}
+	}
+	if retryOffer.AttemptID == "" {
+		t.Fatalf("recent unverified attempt did not produce retry offer: %s", history)
+	}
+	call(http.MethodPut, "/nodes/a/audit-events", map[string]any{"version": 1, "events": []any{map[string]any{
+		"event_id": endpointaudit.StableID("unverified-recovery-retry-request"), "occurred_at": time.Now().UTC(),
+		"peer_node_id": "b", "kind": "attempt_retry_requested", "attempt_id": retryOffer.AttemptID,
+		"previous_attempt_id": attemptID, "endpoint_revision": firstRevision,
+		"peer_endpoint_revision": peerNode.Candidate.Revision,
+	}}}, http.StatusNoContent)
+	history = call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
+	if bytes.Contains(history, []byte(`"delayed_attempt_id":"`+attemptID+`"`)) {
+		t.Fatalf("retry offer was repeated after retry audit: %s", history)
+	}
 	call(http.MethodDelete, "/nodes/b", nil, http.StatusNoContent)
 	call(http.MethodPut, "/nodes/b/registration", registration(3, "198.51.100.4:51820"), http.StatusOK)
 	report = call(http.MethodGet, "/peer-health", nil, http.StatusOK)

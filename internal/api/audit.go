@@ -90,14 +90,16 @@ func (a *API) putAuditEvents(w http.ResponseWriter, r *http.Request) {
 		if event.Kind == "peer_health_changed" || event.Kind == "peer_verification_reported" {
 			event.Direction = "node_to_peer"
 		}
-		if event.Kind == "peer_verification_reported" && event.Result == "verified" {
+		if event.Kind == "peer_verification_reported" && report.NodePublicKey != "" && report.PeerPublicKey != "" {
 			owner, peer := registrations[nodeID], registrations[event.PeerID]
-			if owner.PublicKey != report.NodePublicKey || peer.PublicKey != report.PeerPublicKey ||
-				event.Handshake.Before(owner.RegisteredAt) || event.Handshake.Before(peer.RegisteredAt) {
+			keysMatch := owner.PublicKey == report.NodePublicKey && peer.PublicKey == report.PeerPublicKey
+			if event.Result == "verified" && (!keysMatch || event.Handshake.Before(owner.RegisteredAt) || event.Handshake.Before(peer.RegisteredAt)) {
 				continue
 			}
-			event.NodeKeyID = endpointaudit.StableID(report.NodePublicKey)
-			event.PeerKeyID = endpointaudit.StableID(report.PeerPublicKey)
+			if keysMatch {
+				event.NodeKeyID = endpointaudit.StableID(report.NodePublicKey)
+				event.PeerKeyID = endpointaudit.StableID(report.PeerPublicKey)
+			}
 		}
 		events = append(events, event)
 	}

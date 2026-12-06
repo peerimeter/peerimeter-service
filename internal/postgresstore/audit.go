@@ -83,6 +83,41 @@ func (s *Store) PreviouslyVerified(ctx context.Context, network, node string, si
 	return events, rows.Err()
 }
 
+func (s *Store) PreviouslyUnverified(ctx context.Context, network, node string, since time.Time) ([]endpointaudit.Event, error) {
+	rows, err := s.db.WithContext(ctx).Raw(`
+		SELECT DISTINCT ON (document->>'peer_node_id') document
+		FROM endpoint_audit failed
+		WHERE network_id = ? AND node_id = ? AND received_at >= ?
+		  AND origin = 'agent' AND document->>'kind' = 'peer_verification_reported'
+		  AND document->>'result' = 'unverified' AND document->>'endpoint' <> ''
+		  AND COALESCE(document->>'previous_attempt_id', '') = ''
+		  AND NOT EXISTS (
+			SELECT 1 FROM endpoint_audit retry
+			WHERE retry.network_id = failed.network_id AND retry.node_id = failed.node_id
+			  AND retry.origin = 'agent' AND retry.document->>'kind' = 'attempt_retry_requested'
+			  AND retry.document->>'previous_attempt_id' = failed.document->>'attempt_id'
+		  )
+		ORDER BY document->>'peer_node_id', id DESC
+	`, network, node, since).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []endpointaudit.Event
+	for rows.Next() {
+		var raw []byte
+		var event endpointaudit.Event
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
 func (s *Store) AppendAudit(ctx context.Context, networkID string, events []endpointaudit.Event) error {
 	if len(events) == 0 {
 		return nil
