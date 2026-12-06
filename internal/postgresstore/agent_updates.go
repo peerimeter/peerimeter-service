@@ -237,13 +237,19 @@ func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor
 	var retried agentUpdateJobRow
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current agentUpdateJobRow
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND network_id = ?", jobID, networkID).First(&current).Error; err != nil {
+		if err := tx.Where("id = ? AND network_id = ?", jobID, networkID).First(&current).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return agentupdate.ErrNotFound
 			}
 			return err
 		}
 		if err := lockAgentUpdateNode(tx, current.NetworkID, current.NodeID); err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND network_id = ? AND node_id = ?", jobID, networkID, current.NodeID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return agentupdate.ErrNotFound
+			}
 			return err
 		}
 		if current.State != "failed" && current.State != "expired" {

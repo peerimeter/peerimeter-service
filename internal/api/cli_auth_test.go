@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
@@ -87,7 +88,15 @@ func TestCLIAuthorizationApprovalAndPKCEExchange(t *testing.T) {
 	verifier := strings.Repeat("v", 43)
 	challengeBytes := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
-	store := &cliAuthAPIStore{}
+	fileStore, err := configstore.Open(filepath.Join(t.TempDir(), "config.json"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileStore.Close()
+	if err := fileStore.CreateNetwork(context.Background(), "network-a", json.RawMessage(`{"version":1,"id":"network-a","name":"Network A","cidr":"10.20.0.0/24"}`)); err != nil {
+		t.Fatal(err)
+	}
+	store := &cliAuthAPIStore{ConfigStore: fileStore}
 	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	create := jsonRequest(t, http.MethodPost, "/api/v1/cli/authorization", map[string]string{
@@ -126,6 +135,25 @@ func TestCLIAuthorizationApprovalAndPKCEExchange(t *testing.T) {
 	}
 	if _, ok := issued["network_ids"].([]any); !ok {
 		t.Fatalf("credential network scope missing: %#v", issued)
+	}
+	validToken := issued["credential"].(string)
+	for attempt := 0; attempt < cliCredentialLookupLimit; attempt++ {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a", nil)
+		request.RemoteAddr = "198.51.100.40:12345"
+		request.Header.Set("Authorization", "Bearer pmcli_invalid_"+fmt.Sprint(attempt))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid credential flood request %d status = %d, want unauthorized", attempt+1, response.Code)
+		}
+	}
+	validRequest := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a", nil)
+	validRequest.RemoteAddr = "198.51.100.40:12345"
+	validRequest.Header.Set("Authorization", "Bearer "+validToken)
+	validResponse := httptest.NewRecorder()
+	handler.ServeHTTP(validResponse, validRequest)
+	if validResponse.Code != http.StatusOK {
+		t.Fatalf("issued credential after invalid-token flood status = %d, want 200: %s", validResponse.Code, validResponse.Body)
 	}
 }
 
@@ -185,13 +213,150 @@ func TestInvalidCLICredentialsAreRateLimitedBeforeStoreLookup(t *testing.T) {
 }
 
 func TestCLICredentialLookupBudgetIsIndependentPerCredential(t *testing.T) {
-	api := &API{cliCredentialAuthKeys: make(map[string]cliExchangeWindow)}
+	api := &API{cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
 	now := time.Now()
-	for i := 0; i < cliCredentialLookupLimit+1; i++ {
+	for i := 0; i < 2; i++ {
 		credential := fmt.Sprintf("credential-%d", i)
-		if !api.allowCLICredentialLookup(hashCLISecret(credential), now) {
-			t.Fatalf("credential %d shared a lookup budget with another credential", i)
+		tokenHash := hashCLISecret(credential)
+		api.registerCLICredentialHash(tokenHash, now)
+		for attempt := 0; attempt < cliCredentialLookupLimit; attempt++ {
+			if known, allowed := api.allowCLICredentialLookup(tokenHash, "192.0.2.1", now); !known || !allowed {
+				t.Fatalf("credential %d lookup %d was unexpectedly blocked", i, attempt+1)
+			}
 		}
+		if known, allowed := api.allowCLICredentialLookup(tokenHash, "192.0.2.1", now); !known || allowed {
+			t.Fatalf("credential %d exceeded its independent lookup budget", i)
+		}
+	}
+}
+
+func TestRandomCLICredentialTokensCannotExhaustCredentialLookupBudget(t *testing.T) {
+	validToken := "pmcli_valid_after_flood"
+	store := &cliAuthAPIStore{tokenHash: hashCLISecret(validToken)}
+	store.credential.NetworkIDs = []string{"network-a"}
+	api := &API{key: "admin-key", store: store, cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
+	if _, ok := api.store.(CLIAuthStore); !ok {
+		t.Fatal("test store does not implement CLIAuthStore")
+	}
+	now := time.Now()
+	api.registerCLICredentialHash(hashCLISecret(validToken), now)
+	for i := 0; i < cliExchangeMaxIPEntries*2; i++ {
+		token := fmt.Sprintf("pmcli_random_%d", i)
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+		request = withNetworkID(request, "network-a")
+		if requestNetworkID(request) != "network-a" {
+			t.Fatalf("test request network ID = %q", requestNetworkID(request))
+		}
+		request.RemoteAddr = "198.51.100.3:12345"
+		request.Header.Set("Authorization", "Bearer "+token)
+		if api.validBearerTokenRequest(request) {
+			t.Fatalf("random token %d authenticated unexpectedly", i)
+		}
+	}
+	if store.credentialAuthLookups != cliCredentialLookupLimit {
+		t.Fatalf("random tokens performed %d credential lookups, limit %d", store.credentialAuthLookups, cliCredentialLookupLimit)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+	request = withNetworkID(request, "network-a")
+	request.RemoteAddr = "198.51.100.3:12345"
+	request.Header.Set("Authorization", "Bearer "+validToken)
+	if !api.validBearerTokenRequest(request) {
+		t.Fatal("invalid-token flood blocked an issued valid credential")
+	}
+	if store.credentialAuthLookups != cliCredentialLookupLimit+1 {
+		t.Fatalf("credential lookups after valid auth = %d, want %d", store.credentialAuthLookups, cliCredentialLookupLimit+1)
+	}
+	if len(api.cliCredentialAuthKeys) > cliExchangeMaxIPEntries {
+		t.Fatalf("credential lookup limiter retained %d entries, limit %d", len(api.cliCredentialAuthKeys), cliExchangeMaxIPEntries)
+	}
+}
+
+func withNetworkID(request *http.Request, networkID string) *http.Request {
+	routeContext := chi.NewRouteContext()
+	routeContext.URLParams.Add("networkID", networkID)
+	return request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeContext))
+}
+
+func TestExpiredCredentialBudgetsAreReclaimedForNewCredentials(t *testing.T) {
+	now := time.Now()
+	api := &API{
+		cliCredentialAuthKeys:    make(map[string]cliExchangeWindow),
+		cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialLookupIPs:   make(map[string]cliExchangeWindow),
+	}
+	for i := 0; i < cliCredentialKnownLimit; i++ {
+		api.cliCredentialAuthKeys[fmt.Sprintf("expired-%d", i)] = cliExchangeWindow{startedAt: now.Add(-2 * cliExchangeWindowLength), attempts: cliCredentialLookupLimit}
+	}
+	newHash := hashCLISecret("newly-issued-credential")
+	api.registerCLICredentialHash(newHash, now)
+	if known, allowed := api.allowCLICredentialLookup(newHash, "192.0.2.9", now); !known || !allowed {
+		t.Fatalf("new credential after expired entries = known %t, allowed %t", known, allowed)
+	}
+	if len(api.cliCredentialAuthKeys) > cliCredentialKnownLimit {
+		t.Fatalf("credential budget map retained %d entries, limit %d", len(api.cliCredentialAuthKeys), cliCredentialKnownLimit)
+	}
+}
+
+func TestCredentialHashRestorationRecoversAfterAddressBudgetExhaustion(t *testing.T) {
+	validToken := "pmcli_restored_after_recovery"
+	store := &cliAuthAPIStore{
+		tokenHash:                   hashCLISecret(validToken),
+		activeCredentialTokenHashes: []string{hashCLISecret(validToken)},
+		tokenHashRestoreErr:         errors.New("temporary database failure"),
+	}
+	store.credential.NetworkIDs = []string{"network-a"}
+	api := &API{
+		key: "admin-key", store: store,
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
+	}
+	api.restoreCLICredentialHashes()
+	address := rateLimitAddress("198.51.100.10:12345")
+	for i := 0; i < cliCredentialLookupLimit; i++ {
+		if !api.allowCLIAttempt(api.cliCredentialLookupIPs, address, time.Now(), cliCredentialLookupLimit) {
+			t.Fatalf("failed to exhaust lookup budget at attempt %d", i+1)
+		}
+	}
+	store.tokenHashRestoreErr = nil
+	api.cliCredentialRestoreAt = time.Now().Add(-cliCredentialRestoreRetry)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+	request = withNetworkID(request, "network-a")
+	request.RemoteAddr = "198.51.100.10:12345"
+	request.Header.Set("Authorization", "Bearer "+validToken)
+	if !api.validBearerTokenRequest(request) {
+		t.Fatal("valid restored credential remained blocked after storage recovered")
+	}
+}
+
+func TestValidCredentialIsPromotedAfterAuthenticationWhenRestoreFails(t *testing.T) {
+	validToken := "pmcli_promoted_after_auth"
+	store := &cliAuthAPIStore{
+		tokenHash:                   hashCLISecret(validToken),
+		activeCredentialTokenHashes: []string{hashCLISecret(validToken)},
+		tokenHashRestoreErr:         errors.New("temporary database failure"),
+	}
+	store.credential.NetworkIDs = []string{"network-a"}
+	api := &API{
+		key: "admin-key", store: store,
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
+	}
+	api.restoreCLICredentialHashes()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+	request = withNetworkID(request, "network-a")
+	request.RemoteAddr = "198.51.100.11:12345"
+	request.Header.Set("Authorization", "Bearer "+validToken)
+	if !api.validBearerTokenRequest(request) {
+		t.Fatal("valid credential failed its initial lookup while restoration was unavailable")
+	}
+	address := rateLimitAddress(request.RemoteAddr)
+	for i := 1; i < cliCredentialLookupLimit; i++ {
+		if !api.allowCLIAttempt(api.cliCredentialLookupIPs, address, time.Now(), cliCredentialLookupLimit) {
+			t.Fatalf("failed to exhaust lookup budget at attempt %d", i+1)
+		}
+	}
+	if !api.validBearerTokenRequest(request) {
+		t.Fatal("successfully authenticated credential was not promoted to its independent budget")
 	}
 }
 
@@ -398,13 +563,15 @@ func serveJSON(t *testing.T, handler http.Handler, request *http.Request, status
 
 type cliAuthAPIStore struct {
 	ConfigStore
-	request               cliauth.Request
-	credential            cliauth.Credential
-	tokenHash             string
-	credentials           []cliauth.Credential
-	lastListedUsername    string
-	revokedUsername       string
-	credentialAuthLookups int
+	request                     cliauth.Request
+	credential                  cliauth.Credential
+	tokenHash                   string
+	credentials                 []cliauth.Credential
+	lastListedUsername          string
+	revokedUsername             string
+	credentialAuthLookups       int
+	activeCredentialTokenHashes []string
+	tokenHashRestoreErr         error
 }
 
 func (s *cliAuthAPIStore) ListNetworks(context.Context) (map[string]json.RawMessage, error) {
@@ -474,6 +641,10 @@ func (s *cliAuthAPIStore) RevokeCLICredential(_ context.Context, id, username st
 func (s *cliAuthAPIStore) AuthenticateCLICredential(_ context.Context, tokenHash, networkID string, _ time.Time) (bool, error) {
 	s.credentialAuthLookups++
 	return tokenHash == s.tokenHash && containsNetwork(s.credential.NetworkIDs, networkID), nil
+}
+
+func (s *cliAuthAPIStore) ActiveCLICredentialTokenHashes(_ context.Context, _ int) ([]string, error) {
+	return s.activeCredentialTokenHashes, s.tokenHashRestoreErr
 }
 
 func containsNetwork(networks []string, target string) bool {

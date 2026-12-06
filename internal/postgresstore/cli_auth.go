@@ -145,9 +145,11 @@ func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, ca
 			return err
 		}
 		var row cliCredentialRow
+		replacedTokenHash := ""
 		lookupErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("username = ? AND device_id = ? AND revoked_at IS NULL", authorization.ApprovedUser, authorization.DeviceID).First(&row).Error
 		switch {
 		case lookupErr == nil:
+			replacedTokenHash = row.TokenHash
 			if err := tx.Model(&row).Updates(map[string]any{
 				"token_hash": tokenHash, "device_name": authorization.DeviceName,
 				"network_ids": datatypes.JSON(encoded), "last_used_at": nil,
@@ -156,6 +158,16 @@ func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, ca
 			}
 			row.TokenHash, row.DeviceName, row.NetworkIDs, row.LastUsedAt = tokenHash, authorization.DeviceName, datatypes.JSON(encoded), nil
 		case errors.Is(lookupErr, gorm.ErrRecordNotFound):
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(96319, 1)").Error; err != nil {
+				return err
+			}
+			var activeCredentials int64
+			if err := tx.Model(&cliCredentialRow{}).Where("revoked_at IS NULL").Count(&activeCredentials).Error; err != nil {
+				return err
+			}
+			if activeCredentials >= cliauth.MaxActiveCredentials {
+				return cliauth.ErrCredentialLimit
+			}
 			row = cliCredentialRow{
 				ID: credentialID, DeviceID: authorization.DeviceID, TokenHash: tokenHash, Username: authorization.ApprovedUser,
 				DeviceName: authorization.DeviceName, NetworkIDs: datatypes.JSON(encoded), CreatedAt: now,
@@ -166,7 +178,7 @@ func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, ca
 		default:
 			return lookupErr
 		}
-		credential = cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt}
+		credential = cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt, ReplacedTokenHash: replacedTokenHash}
 		return nil
 	})
 	return credential, err
@@ -199,6 +211,19 @@ func (s *Store) ListCLICredentials(ctx context.Context, username string) ([]clia
 
 func (s *Store) RevokeCLICredential(ctx context.Context, id, username string, now time.Time) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var identity cliCredentialRow
+		identityQuery := tx.Select("device_id").Where("id = ?", id)
+		if username != "" {
+			identityQuery = identityQuery.Where("username = ?", username)
+		}
+		if err := identityQuery.First(&identity).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return cliauth.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 96318))", "cli-credential-revoke:"+identity.DeviceID).Error; err != nil {
+			return err
+		}
 		var credential cliCredentialRow
 		query := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND revoked_at IS NULL", id)
 		if username != "" {
@@ -268,6 +293,33 @@ func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networ
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *Store) ActiveCLICredentialTokenHashes(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		return []string{}, nil
+	}
+	var hashes []string
+	err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("revoked_at IS NULL").Order("created_at DESC").Limit(limit).
+		Pluck("token_hash", &hashes).Error
+	return hashes, err
+}
+
+func (s *Store) CLICredentialTokenHash(ctx context.Context, id string) (string, error) {
+	var tokenHash string
+	err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
+		Where("id = ? AND revoked_at IS NULL", id).Pluck("token_hash", &tokenHash).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", cliauth.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if tokenHash == "" {
+		return "", cliauth.ErrNotFound
+	}
+	return tokenHash, nil
 }
 
 func (s *Store) ResolveCLICredential(ctx context.Context, tokenHash, networkID string, now time.Time) (string, bool, error) {

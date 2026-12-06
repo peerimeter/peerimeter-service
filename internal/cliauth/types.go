@@ -5,7 +5,12 @@ import (
 	"time"
 )
 
-var ErrNotFound = errors.New("CLI authorization resource not found")
+const MaxActiveCredentials = 65536
+
+var (
+	ErrNotFound        = errors.New("CLI authorization resource not found")
+	ErrCredentialLimit = errors.New("maximum active CLI credentials reached")
+)
 
 type Request struct {
 	ID            string
@@ -23,12 +28,13 @@ type Request struct {
 }
 
 type Credential struct {
-	ID         string
-	Username   string
-	Name       string
-	NetworkIDs []string
-	CreatedAt  time.Time
-	LastUsedAt *time.Time
-	RevokedAt  *time.Time
-	TokenHash  string
+	ID                string
+	Username          string
+	Name              string
+	NetworkIDs        []string
+	CreatedAt         time.Time
+	LastUsedAt        *time.Time
+	RevokedAt         *time.Time
+	TokenHash         string
+	ReplacedTokenHash string
 }

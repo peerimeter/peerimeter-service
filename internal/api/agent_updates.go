@@ -114,6 +114,7 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 			ID: id, Version: agentupdate.APIVersion, NetworkID: networkID, NodeID: nodeID,
 			ReleaseTag: target, OS: registration.OS, Arch: registration.Arch, ArtifactSHA: asset.SHA256,
 			State: "queued", RequestedBy: actor, QueuedAt: now, ExpiresAt: now.Add(updateJobLifetime), UpdatedAt: now,
+			Attempt: 1,
 		})
 	}
 	if err := store.CreateAgentUpdateJobs(r.Context(), jobs); err != nil {

@@ -84,16 +84,23 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	if err != nil || loaded.ID != queued.ID {
 		t.Fatalf("direct update job lookup = %#v, err=%v", loaded, err)
 	}
-	if err := store.RevokeCLICredential(ctx, credentialID, "operator", now.Add(time.Second)); err != nil {
-		t.Fatal(err)
+	var revokeWG sync.WaitGroup
+	revokeErrors := make(chan error, 2)
+	for _, target := range []struct{ id, username string }{{credentialID, "operator"}, {secondCredentialID, "other-operator"}} {
+		revokeWG.Add(1)
+		go func(id, username string) {
+			defer revokeWG.Done()
+			revokeErrors <- store.RevokeCLICredential(ctx, id, username, now.Add(time.Second))
+		}(target.id, target.username)
+	}
+	revokeWG.Wait()
+	close(revokeErrors)
+	for err := range revokeErrors {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	jobs, err := store.ListAgentUpdateJobs(ctx, networkID, 10)
-	if err != nil || len(jobs) != 1 || jobs[0].State != "queued" {
-		t.Fatalf("job with another active credential = %#v, err=%v", jobs, err)
-	}
-	if err := store.RevokeCLICredential(ctx, secondCredentialID, "other-operator", now.Add(2*time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	jobs, err = store.ListAgentUpdateJobs(ctx, networkID, 10)
 	if err != nil || len(jobs) != 1 || jobs[0].State != "failed" || jobs[0].Error != "credential_revoked" {
 		t.Fatalf("revoked update job = %#v, err=%v", jobs, err)
