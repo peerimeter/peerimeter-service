@@ -18,7 +18,7 @@ type agentUpdateJobRow struct {
 	ReleaseTag    string
 	OS            string
 	Arch          string
-	ArtifactSHA   string
+	ArtifactSHA   string `gorm:"column:artifact_sha256"`
 	State         string
 	RequestedBy   string
 	QueuedAt      time.Time
