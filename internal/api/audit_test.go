@@ -64,3 +64,17 @@ func TestGetAuditEventsRejectsDescendingAfterCursor(t *testing.T) {
 		t.Fatalf("GET descending page with after cursor = %d, want 400: %s", response.Code, response.Body)
 	}
 }
+
+func TestValidReportedEventAcceptsCandidateRetained(t *testing.T) {
+	now := time.Now().UTC()
+	event := reportedEvent{
+		EventID:    "0123456789abcdef0123456789abcdef",
+		Kind:       "recovery_finished",
+		OccurredAt: now,
+		SyncID:     "fedcba9876543210fedcba9876543210",
+		Result:     "candidate_retained",
+	}
+	if !validReportedEvent(event, "node-1", now) {
+		t.Fatalf("validReportedEvent(%+v) = false, want true", event)
+	}
+}
