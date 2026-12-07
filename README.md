@@ -267,7 +267,7 @@ token. Requests and responses use JSON. Config and registration documents use
 | `POST` | `/api/v1/cli/token` | Exchange a one-time authorization code and verifier for a network-scoped CLI credential. |
 | `POST` | `/api/v1/auth/logout` | Clear the current signed dashboard session cookie. |
 | `GET` | `/api/v1/version` | Return the running service release version. |
-| `GET` | `/api/v1/agent-updates/releases` | Return the ten most recent published stable agent releases and platform artifact SHA-256 digests. |
+| `GET` | `/api/v1/agent-updates/releases` | Return the ten most recent published stable agent releases and platform artifact SHA-256 digests. The optional `?refresh=true` query bypasses the 15-minute catalog cache. |
 | `POST` / `GET` | `/api/v1/networks/{networkID}/agent-updates` | Create one version-pinned update job per selected registered node, or list network jobs. |
 | `POST` | `/api/v1/networks/{networkID}/agent-updates/{jobID}/retry` | Retry a failed or expired update job. |
 | `POST` | `/api/v1/networks/{networkID}/nodes/{nodeID}/agent-updates/claim` | Claim an update using the network enrollment token or active CLI credential and this node's Ed25519 proof. |

@@ -26,7 +26,13 @@ var safeUpdateErrorCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 var safeUpdateProofNonce = regexp.MustCompile(`^[A-Za-z0-9_-]{22,128}$`)
 
 func (a *API) listAgentUpdateReleases(w http.ResponseWriter, r *http.Request) {
-	catalog := a.releaseCatalog.get(r.Context(), time.Now().UTC())
+	var catalog agentupdate.Catalog
+	if r.URL.Query().Get("refresh") == "true" {
+		catalog = a.releaseCatalog.forceRefresh(r.Context(), time.Now().UTC())
+	} else {
+		catalog = a.releaseCatalog.get(r.Context(), time.Now().UTC())
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, catalog)
 }
 

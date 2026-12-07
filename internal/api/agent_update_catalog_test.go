@@ -56,6 +56,50 @@ func TestReleaseCatalogCacheMarksCachedCatalogStaleOnRefreshFailure(t *testing.T
 	}
 }
 
+func TestListAgentUpdateReleasesForcesRefreshOnlyWhenRequested(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `[{"tag_name":"v1.3.0","published_at":"2026-12-05T10:00:00Z","assets":[{"name":"peerimeter-agent-linux-x86_64","digest":"sha256:`+strings.Repeat("a", 64)+`"}]}]`)
+	}))
+	defer server.Close()
+	now := time.Now().UTC()
+	cache := &releaseCatalogCache{
+		client: server.Client(), endpoint: server.URL, cacheTTL: time.Hour,
+		fetchedAt: now, catalog: agentReleaseTestCatalog(now),
+	}
+	api := &API{releaseCatalog: cache}
+	requestCatalog := func(path string) agentupdate.Catalog {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		response := httptest.NewRecorder()
+		api.listAgentUpdateReleases(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("listAgentUpdateReleases() status = %d", response.Code)
+		}
+		var catalog agentupdate.Catalog
+		if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil {
+			t.Fatal(err)
+		}
+		if got := response.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		return catalog
+	}
+
+	if got := requestCatalog("/api/v1/agent-updates/releases"); got.LatestTag != "v1.2.0" {
+		t.Fatalf("cached latest tag = %q, want v1.2.0", got.LatestTag)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("ordinary catalog request fetched GitHub %d times, want 0", requests.Load())
+	}
+	if got := requestCatalog("/api/v1/agent-updates/releases?refresh=true"); got.LatestTag != "v1.3.0" {
+		t.Fatalf("forced latest tag = %q, want v1.3.0", got.LatestTag)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("forced catalog request fetched GitHub %d times, want 1", requests.Load())
+	}
+}
+
 func TestReleaseCatalogCacheCoalescesConcurrentRefreshes(t *testing.T) {
 	var requests atomic.Int32
 	started := make(chan struct{})
