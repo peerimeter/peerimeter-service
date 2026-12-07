@@ -146,7 +146,7 @@ func validReportedEvent(event reportedEvent, nodeID string, now time.Time) bool 
 				validWireGuardKey(event.NodePublicKey) && validWireGuardKey(event.PeerPublicKey)) ||
 				slices.Contains([]string{"unverified", "cancelled", "reconcile_failed", "unsupported"}, event.Result))
 	case "recovery_finished":
-		return slices.Contains([]string{"candidate_registered", "stun_failed", "registration_failed"}, event.Result)
+		return slices.Contains([]string{"candidate_registered", "candidate_retained", "stun_failed", "registration_failed"}, event.Result)
 	default:
 		return false
 	}
