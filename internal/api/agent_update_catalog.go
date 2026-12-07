@@ -43,13 +43,32 @@ func newReleaseCatalogCache() *releaseCatalogCache {
 	}
 }
 
+type catalogLoadMode uint8
+
+const (
+	catalogUseCache catalogLoadMode = iota
+	catalogForceRefresh
+)
+
 func (cache *releaseCatalogCache) get(ctx context.Context, now time.Time) agentupdate.Catalog {
-	if catalog, fresh := cache.cachedCatalog(now); fresh {
-		return catalog
+	return cache.load(ctx, now, catalogUseCache)
+}
+
+func (cache *releaseCatalogCache) forceRefresh(ctx context.Context, now time.Time) agentupdate.Catalog {
+	return cache.load(ctx, now, catalogForceRefresh)
+}
+
+func (cache *releaseCatalogCache) load(ctx context.Context, now time.Time, mode catalogLoadMode) agentupdate.Catalog {
+	if mode == catalogUseCache {
+		if catalog, fresh := cache.cachedCatalog(now); fresh {
+			return catalog
+		}
 	}
 	refreshResult := cache.refresh.DoChan("refresh", func() (any, error) {
-		if catalog, fresh := cache.cachedCatalog(now); fresh {
-			return catalog, nil
+		if mode == catalogUseCache {
+			if catalog, fresh := cache.cachedCatalog(now); fresh {
+				return catalog, nil
+			}
 		}
 		refreshCtx, cancel := context.WithTimeout(context.Background(), agentReleaseTimeout)
 		defer cancel()
