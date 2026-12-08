@@ -431,14 +431,16 @@ func (a *API) addCLICredentialHash(tokenHash string, now time.Time, attempts int
 	if a.cliKnownCredentialHashes == nil {
 		a.cliKnownCredentialHashes = make(map[string]time.Time)
 	}
-	for key, expiration := range a.cliKnownCredentialHashes {
-		if !expiration.IsZero() && !now.Before(expiration) {
-			delete(a.cliKnownCredentialHashes, key)
-			delete(a.cliCredentialAuthKeys, key)
-		}
-	}
 	if _, exists := a.cliKnownCredentialHashes[tokenHash]; !exists && len(a.cliKnownCredentialHashes) >= cliCredentialKnownLimit {
-		return
+		for key, expiration := range a.cliKnownCredentialHashes {
+			if !expiration.IsZero() && !now.Before(expiration) {
+				delete(a.cliKnownCredentialHashes, key)
+				delete(a.cliCredentialAuthKeys, key)
+			}
+		}
+		if len(a.cliKnownCredentialHashes) >= cliCredentialKnownLimit {
+			return
+		}
 	}
 	a.cliKnownCredentialHashes[tokenHash] = expiresAt
 	window, exists := a.cliCredentialAuthKeys[tokenHash]

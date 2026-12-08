@@ -319,6 +319,30 @@ func TestExpiredCredentialBudgetsAreReclaimedForNewCredentials(t *testing.T) {
 	}
 }
 
+func TestKnownHashRejectedByStoreIsEvictedFromLookupCache(t *testing.T) {
+	staleToken := "pmcli_stale_replica_token"
+	store := &cliAuthAPIStore{tokenHash: hashCLISecret("pmcli_new_current_token")}
+	store.credential.NetworkIDs = []string{"network-a"}
+	api := &API{
+		key: "admin-key", store: store,
+		cliCredentialAuthKeys:    make(map[string]cliExchangeWindow),
+		cliKnownCredentialHashes: make(map[string]time.Time),
+		cliCredentialLookupIPs:   make(map[string]cliExchangeWindow),
+	}
+	staleHash := hashCLISecret(staleToken)
+	api.registerCLICredentialHash(staleHash, time.Now())
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+	request = withNetworkID(request, "network-a")
+	request.RemoteAddr = "198.51.100.61:12345"
+	request.Header.Set("Authorization", "Bearer "+staleToken)
+	if api.validBearerTokenRequest(request) {
+		t.Fatal("store-rejected stale credential authenticated")
+	}
+	if _, exists := api.cliKnownCredentialHashes[staleHash]; exists {
+		t.Fatal("store-rejected credential remained privileged in the lookup cache")
+	}
+}
+
 func TestCredentialHashRestorationRecoversAfterAddressBudgetExhaustion(t *testing.T) {
 	validToken := "pmcli_restored_after_recovery"
 	store := &cliAuthAPIStore{
