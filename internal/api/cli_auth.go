@@ -29,13 +29,15 @@ const (
 	cliExchangeAttemptLimit   = 12
 	cliCredentialLookupLimit  = 600 // Per-credential budget bounds repeated unauthenticated database lookups without sharing a NAT-wide bucket.
 	cliExchangeMaxIPEntries   = 4096
-	cliCredentialKnownLimit   = cliauth.MaxActiveCredentials
+	cliCredentialKnownLimit   = 2 * cliauth.MaxActiveCredentials
 	cliCredentialRestoreRetry = 5 * time.Second
 	cliExchangeOverflowKey    = "__cli_auth_rate_limit_overflow__"
 	cliCredentialNetworkLimit = 64
 )
 
 var pkceValuePattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
+var cliCredentialRotationIDPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
+var cliCredentialTokenPattern = regexp.MustCompile(`^pmcli_(?:[A-Za-z0-9_-]{43}|[a-fA-F0-9]{64})$`)
 
 type cliExchangeWindow struct {
 	startedAt time.Time
@@ -306,13 +308,67 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"credential_id": credential.ID, "credential": cliCredentialPrefix + secret, "network_ids": credential.NetworkIDs})
 }
 
+func (a *API) rotateCLICredential(w http.ResponseWriter, r *http.Request) {
+	if !a.allowCLIAuthAttempt(a.clientAddress(r), time.Now()) {
+		writeError(w, http.StatusTooManyRequests, "too many CLI credential rotation attempts")
+		return
+	}
+	networkID := chi.URLParam(r, "networkID")
+	if !networking.ValidID(networkID) {
+		writeError(w, http.StatusBadRequest, "networkID is invalid")
+		return
+	}
+	provided, ok := bearerToken(r)
+	if !ok || !cliCredentialTokenPattern.MatchString(provided) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var input struct {
+		Version       int    `json:"version"`
+		RotationID    string `json:"rotation_id"`
+		NewCredential string `json:"new_credential"`
+	}
+	if !decodeCLIJSON(w, r, &input) {
+		return
+	}
+	if input.Version != 1 || !cliCredentialRotationIDPattern.MatchString(input.RotationID) || !cliCredentialTokenPattern.MatchString(input.NewCredential) || input.NewCredential == provided {
+		writeError(w, http.StatusBadRequest, "CLI credential rotation request is invalid")
+		return
+	}
+	store, ok := a.cliAuthStore(w)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	currentHash, replacementHash := hashCLISecret(provided), hashCLISecret(input.NewCredential)
+	credential, err := store.RotateCLICredential(r.Context(), currentHash, replacementHash, input.RotationID, networkID, now)
+	if errors.Is(err, cliauth.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "CLI credential is no longer active for this network")
+		return
+	}
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "rotate CLI credential", "error", err)
+		writeError(w, http.StatusInternalServerError, "could not rotate CLI credential")
+		return
+	}
+	a.forgetCLICredentialHash(credential.ReplacedTokenHash)
+	a.registerPreviousCLICredentialHash(currentHash, credential.PreviousTokenExpiresAt, now)
+	a.registerCLICredentialHash(replacementHash, now)
+	writeJSON(w, http.StatusOK, map[string]any{"version": 1, "credential_id": credential.ID, "network_ids": credential.NetworkIDs})
+}
+
 func (a *API) allowCLIAuthAttempt(remoteAddr string, now time.Time) bool {
 	return a.allowCLIAttempt(a.cliExchangeIPs, rateLimitAddress(remoteAddr), now, cliExchangeAttemptLimit)
 }
 
 func (a *API) allowCLICredentialLookup(ctx context.Context, tokenHash, remoteAddr string, now time.Time) (bool, bool) {
 	a.cliExchangeMu.Lock()
-	_, known := a.cliKnownCredentialHashes[tokenHash]
+	expiresAt, known := a.cliKnownCredentialHashes[tokenHash]
+	if known && !expiresAt.IsZero() && !now.Before(expiresAt) {
+		delete(a.cliKnownCredentialHashes, tokenHash)
+		delete(a.cliCredentialAuthKeys, tokenHash)
+		known = false
+	}
 	if known {
 		window, exists := a.cliCredentialAuthKeys[tokenHash]
 		if !exists || now.Sub(window.startedAt) >= cliExchangeWindowLength {
@@ -353,26 +409,38 @@ func (a *API) allowCLICredentialLookup(ctx context.Context, tokenHash, remoteAdd
 }
 
 func (a *API) rememberCLICredentialLookup(tokenHash string, now time.Time) {
-	a.addCLICredentialHash(tokenHash, now, 1)
+	a.addCLICredentialHash(tokenHash, now, 1, time.Time{})
 }
 
 func (a *API) registerCLICredentialHash(tokenHash string, now time.Time) {
-	a.addCLICredentialHash(tokenHash, now, 0)
+	a.addCLICredentialHash(tokenHash, now, 0, time.Time{})
 }
 
-func (a *API) addCLICredentialHash(tokenHash string, now time.Time, attempts int) {
+func (a *API) registerPreviousCLICredentialHash(tokenHash string, expiresAt, now time.Time) {
+	if !expiresAt.IsZero() && now.Before(expiresAt) {
+		a.addCLICredentialHash(tokenHash, now, 0, expiresAt)
+	}
+}
+
+func (a *API) addCLICredentialHash(tokenHash string, now time.Time, attempts int, expiresAt time.Time) {
 	a.cliExchangeMu.Lock()
 	defer a.cliExchangeMu.Unlock()
 	if a.cliCredentialAuthKeys == nil {
 		a.cliCredentialAuthKeys = make(map[string]cliExchangeWindow)
 	}
 	if a.cliKnownCredentialHashes == nil {
-		a.cliKnownCredentialHashes = make(map[string]struct{})
+		a.cliKnownCredentialHashes = make(map[string]time.Time)
+	}
+	for key, expiration := range a.cliKnownCredentialHashes {
+		if !expiration.IsZero() && !now.Before(expiration) {
+			delete(a.cliKnownCredentialHashes, key)
+			delete(a.cliCredentialAuthKeys, key)
+		}
 	}
 	if _, exists := a.cliKnownCredentialHashes[tokenHash]; !exists && len(a.cliKnownCredentialHashes) >= cliCredentialKnownLimit {
 		return
 	}
-	a.cliKnownCredentialHashes[tokenHash] = struct{}{}
+	a.cliKnownCredentialHashes[tokenHash] = expiresAt
 	window, exists := a.cliCredentialAuthKeys[tokenHash]
 	if !exists && attempts == 0 {
 		return
@@ -422,7 +490,11 @@ func (a *API) restoreCLICredentialHashes(parent context.Context) {
 		return
 	}
 	for _, hash := range hashes {
-		a.registerCLICredentialHash(hash, now)
+		if hash.ExpiresAt.IsZero() {
+			a.registerCLICredentialHash(hash.Hash, now)
+		} else {
+			a.registerPreviousCLICredentialHash(hash.Hash, hash.ExpiresAt, now)
+		}
 	}
 	a.cliExchangeMu.Lock()
 	a.cliCredentialHashesReady = true
