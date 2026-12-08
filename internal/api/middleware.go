@@ -105,6 +105,8 @@ func (a *API) validBearerTokenRequest(r *http.Request) bool {
 	valid, err := store.AuthenticateCLICredential(r.Context(), hashCLISecret(provided), networkID, time.Now())
 	if valid && err == nil && !knownCredential {
 		a.rememberCLICredentialLookup(tokenHash, time.Now())
+	} else if !valid && err == nil {
+		a.forgetCLICredentialHash(tokenHash)
 	}
 	return err == nil && valid
 }
