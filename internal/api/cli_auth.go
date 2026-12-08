@@ -491,16 +491,36 @@ func (a *API) restoreCLICredentialHashes(parent context.Context) {
 		}
 		return
 	}
-	for _, hash := range hashes {
-		if hash.ExpiresAt.IsZero() {
-			a.registerCLICredentialHash(hash.Hash, now)
-		} else {
-			a.registerPreviousCLICredentialHash(hash.Hash, hash.ExpiresAt, now)
-		}
-	}
+	a.restoreCLICredentialHashBatch(hashes, now)
 	a.cliExchangeMu.Lock()
 	a.cliCredentialHashesReady = true
 	a.cliExchangeMu.Unlock()
+}
+
+func (a *API) restoreCLICredentialHashBatch(hashes []cliauth.CredentialTokenHash, now time.Time) {
+	a.cliExchangeMu.Lock()
+	defer a.cliExchangeMu.Unlock()
+	if a.cliKnownCredentialHashes == nil {
+		a.cliKnownCredentialHashes = make(map[string]time.Time)
+	}
+	if a.cliCredentialAuthKeys == nil {
+		a.cliCredentialAuthKeys = make(map[string]cliExchangeWindow)
+	}
+	for key, expiration := range a.cliKnownCredentialHashes {
+		if !expiration.IsZero() && !now.Before(expiration) {
+			delete(a.cliKnownCredentialHashes, key)
+			delete(a.cliCredentialAuthKeys, key)
+		}
+	}
+	for _, hash := range hashes {
+		if hash.Hash == "" || (!hash.ExpiresAt.IsZero() && !now.Before(hash.ExpiresAt)) {
+			continue
+		}
+		if _, exists := a.cliKnownCredentialHashes[hash.Hash]; !exists && len(a.cliKnownCredentialHashes) >= cliCredentialKnownLimit {
+			break
+		}
+		a.cliKnownCredentialHashes[hash.Hash] = hash.ExpiresAt
+	}
 }
 
 func (a *API) forgetCLICredentialHash(tokenHash string) {
