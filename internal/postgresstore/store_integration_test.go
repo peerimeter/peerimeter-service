@@ -472,4 +472,51 @@ func TestPostgresCLIAuthCodeIsOneTimeAndCredentialsRotateByDevice(t *testing.T) 
 	if err := store.db.First(&used, "token_hash = ?", "token-hash-two").Error; err != nil || used.LastUsedAt == nil || !used.LastUsedAt.Equal(now.Add(time.Minute+time.Second)) {
 		t.Fatalf("last-used timestamp did not refresh after one minute: got=%v err=%v", used.LastUsedAt, err)
 	}
+
+	renewed, err := store.RotateCLICredential(ctx, "token-hash-two", "token-hash-three", "rotation-000000000001", "network-b", now.Add(2*time.Minute))
+	if err != nil || renewed.ID != first.ID || len(renewed.NetworkIDs) != 1 || renewed.NetworkIDs[0] != "network-b" {
+		t.Fatalf("renew credential = %#v, err=%v", renewed, err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-b", now.Add(2*time.Minute+time.Second)); err != nil || !valid {
+		t.Fatalf("previous token did not remain valid during rotation grace: valid=%t err=%v", valid, err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-three", "network-b", now.Add(2*time.Minute+time.Second)); err != nil || !valid {
+		t.Fatalf("renewed token was not active: valid=%t err=%v", valid, err)
+	}
+	activeHashes, err := store.ActiveCLICredentialTokenHashes(ctx, 10)
+	if err != nil {
+		t.Fatalf("restore active credential hashes: %v", err)
+	}
+	if !hasCredentialHash(activeHashes, "token-hash-three", time.Time{}) || !hasCredentialHash(activeHashes, "token-hash-two", now.Add(2*time.Minute+cliauth.CredentialRotationGrace)) {
+		t.Fatalf("restored token hashes omit the active token or grace-period previous token: %#v", activeHashes)
+	}
+	retry, err := store.RotateCLICredential(ctx, "token-hash-two", "token-hash-three", "rotation-000000000001", "network-b", now.Add(2*time.Minute+2*time.Second))
+	if err != nil || retry.ID != first.ID {
+		t.Fatalf("idempotent renewal retry = %#v, err=%v", retry, err)
+	}
+	if _, err := store.RotateCLICredential(ctx, "token-hash-two", "token-hash-four", "rotation-000000000002", "network-b", now.Add(2*time.Minute+3*time.Second)); !errors.Is(err, cliauth.ErrNotFound) {
+		t.Fatalf("previous token started a different rotation: err=%v", err)
+	}
+	if valid, err := store.AuthenticateCLICredential(ctx, "token-hash-two", "network-b", now.Add(2*time.Minute+cliauth.CredentialRotationGrace+time.Second)); err != nil || valid {
+		t.Fatalf("previous token remained valid after grace: valid=%t err=%v", valid, err)
+	}
+	if _, err := store.RotateCLICredential(ctx, "token-hash-two", "token-hash-three", "rotation-000000000001", "network-b", now.Add(24*time.Hour)); err != nil {
+		t.Fatalf("exact rotation replay failed after grace: %v", err)
+	}
+}
+
+func hasCredentialHash(hashes []cliauth.CredentialTokenHash, hash string, expiry time.Time) bool {
+	for _, candidate := range hashes {
+		if candidate.Hash != hash {
+			continue
+		}
+		if expiry.IsZero() {
+			return candidate.ExpiresAt.IsZero()
+		}
+		delta := candidate.ExpiresAt.Sub(expiry)
+		if delta >= -time.Millisecond && delta <= time.Millisecond {
+			return true
+		}
+	}
+	return false
 }

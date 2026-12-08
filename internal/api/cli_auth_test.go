@@ -23,6 +23,15 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
 )
 
+func TestCLICredentialTokenPatternAcceptsBrowserIssuedLegacyToken(t *testing.T) {
+	if !cliCredentialTokenPattern.MatchString("pmcli_" + strings.Repeat("a", 64)) {
+		t.Fatal("rejected a token issued by the browser authorization flow")
+	}
+	if !cliCredentialTokenPattern.MatchString("pmcli_" + strings.Repeat("a", 43)) {
+		t.Fatal("rejected a newly generated base64url credential")
+	}
+}
+
 func TestValidLoopbackCallback(t *testing.T) {
 	cases := []struct {
 		name string
@@ -155,6 +164,19 @@ func TestCLIAuthorizationApprovalAndPKCEExchange(t *testing.T) {
 	if validResponse.Code != http.StatusOK {
 		t.Fatalf("issued credential after invalid-token flood status = %d, want 200: %s", validResponse.Code, validResponse.Body)
 	}
+	replacement := "pmcli_" + strings.Repeat("b", 43)
+	rotationBody, err := json.Marshal(map[string]any{"version": 1, "rotation_id": strings.Repeat("c", 24), "new_credential": replacement})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotate := httptest.NewRequest(http.MethodPost, "/api/v1/networks/network-a/cli/credentials/rotate", strings.NewReader(string(rotationBody)))
+	rotate.Header.Set("Authorization", "Bearer "+validToken)
+	rotate.Header.Set("Content-Type", "application/json")
+	rotationResponse := httptest.NewRecorder()
+	handler.ServeHTTP(rotationResponse, rotate)
+	if rotationResponse.Code != http.StatusOK {
+		t.Fatalf("browser-issued credential renewal status = %d: %s", rotationResponse.Code, rotationResponse.Body)
+	}
 }
 
 func TestCLICredentialCannotMintJoinBundle(t *testing.T) {
@@ -213,7 +235,7 @@ func TestInvalidCLICredentialsAreRateLimitedBeforeStoreLookup(t *testing.T) {
 }
 
 func TestCLICredentialLookupBudgetIsIndependentPerCredential(t *testing.T) {
-	api := &API{cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
+	api := &API{cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
 	now := time.Now()
 	for i := 0; i < 2; i++ {
 		credential := fmt.Sprintf("credential-%d", i)
@@ -234,7 +256,7 @@ func TestRandomCLICredentialTokensCannotExhaustCredentialLookupBudget(t *testing
 	validToken := "pmcli_valid_after_flood"
 	store := &cliAuthAPIStore{tokenHash: hashCLISecret(validToken)}
 	store.credential.NetworkIDs = []string{"network-a"}
-	api := &API{key: "admin-key", store: store, cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
+	api := &API{key: "admin-key", store: store, cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time), cliCredentialLookupIPs: make(map[string]cliExchangeWindow)}
 	if _, ok := api.store.(CLIAuthStore); !ok {
 		t.Fatal("test store does not implement CLIAuthStore")
 	}
@@ -281,7 +303,7 @@ func TestExpiredCredentialBudgetsAreReclaimedForNewCredentials(t *testing.T) {
 	now := time.Now()
 	api := &API{
 		cliCredentialAuthKeys:    make(map[string]cliExchangeWindow),
-		cliKnownCredentialHashes: make(map[string]struct{}),
+		cliKnownCredentialHashes: make(map[string]time.Time),
 		cliCredentialLookupIPs:   make(map[string]cliExchangeWindow),
 	}
 	for i := 0; i < cliCredentialKnownLimit; i++ {
@@ -301,13 +323,13 @@ func TestCredentialHashRestorationRecoversAfterAddressBudgetExhaustion(t *testin
 	validToken := "pmcli_restored_after_recovery"
 	store := &cliAuthAPIStore{
 		tokenHash:                   hashCLISecret(validToken),
-		activeCredentialTokenHashes: []string{hashCLISecret(validToken)},
+		activeCredentialTokenHashes: []cliauth.CredentialTokenHash{{Hash: hashCLISecret(validToken)}},
 		tokenHashRestoreErr:         errors.New("temporary database failure"),
 	}
 	store.credential.NetworkIDs = []string{"network-a"}
 	api := &API{
 		key: "admin-key", store: store,
-		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time),
 		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
 	}
 	api.restoreCLICredentialHashes(context.Background())
@@ -328,17 +350,56 @@ func TestCredentialHashRestorationRecoversAfterAddressBudgetExhaustion(t *testin
 	}
 }
 
+func TestRestoredPreviousCredentialSurvivesInvalidTokenFloodDuringGrace(t *testing.T) {
+	previousToken := "pmcli_previous_after_restart"
+	currentToken := "pmcli_current_after_restart"
+	fileStore, err := configstore.Open(filepath.Join(t.TempDir(), "config.json"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileStore.Close()
+	if err := fileStore.CreateNetwork(context.Background(), "network-a", json.RawMessage(`{"version":1,"id":"network-a","name":"Network A","cidr":"10.20.0.0/24"}`)); err != nil {
+		t.Fatal(err)
+	}
+	store := &cliAuthAPIStore{
+		ConfigStore: fileStore,
+		tokenHash:   hashCLISecret(currentToken), previousTokenHash: hashCLISecret(previousToken),
+		previousTokenExpiresAt: time.Now().Add(cliauth.CredentialRotationGrace),
+	}
+	store.credential.NetworkIDs = []string{"network-a"}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	remoteAddr := "198.51.100.55:12345"
+	for i := 0; i < cliCredentialLookupLimit; i++ {
+		invalid := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+		invalid.RemoteAddr = remoteAddr
+		invalid.Header.Set("Authorization", "Bearer pmcli_invalid_flood")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, invalid)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid-token flood request %d status=%d", i+1, response.Code)
+		}
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/network-a/config", nil)
+	request.RemoteAddr = remoteAddr
+	request.Header.Set("Authorization", "Bearer "+previousToken)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code == http.StatusUnauthorized || store.credentialAuthLookups == 0 {
+		t.Fatalf("restored previous credential was rejected before the route: %d %s", response.Code, response.Body)
+	}
+}
+
 func TestValidCredentialIsPromotedAfterAuthenticationWhenRestoreFails(t *testing.T) {
 	validToken := "pmcli_promoted_after_auth"
 	store := &cliAuthAPIStore{
 		tokenHash:                   hashCLISecret(validToken),
-		activeCredentialTokenHashes: []string{hashCLISecret(validToken)},
+		activeCredentialTokenHashes: []cliauth.CredentialTokenHash{{Hash: hashCLISecret(validToken)}},
 		tokenHashRestoreErr:         errors.New("temporary database failure"),
 	}
 	store.credential.NetworkIDs = []string{"network-a"}
 	api := &API{
 		key: "admin-key", store: store,
-		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time),
 		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
 	}
 	api.restoreCLICredentialHashes(context.Background())
@@ -364,7 +425,7 @@ func TestCredentialRestoreUsesRequestCancellation(t *testing.T) {
 	store := &cliAuthAPIStore{restoreStarted: make(chan struct{})}
 	api := &API{
 		key: "admin-key", store: store,
-		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}),
+		cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time),
 		cliCredentialLookupIPs: make(map[string]cliExchangeWindow),
 	}
 	address := rateLimitAddress("198.51.100.12:12345")
@@ -475,6 +536,54 @@ func TestManagementAdminsCanListAndRevokeAnyCLICredential(t *testing.T) {
 				t.Fatalf("revoke response = %d %s, username scope = %q", response.Code, response.Body, store.revokedUsername)
 			}
 		})
+	}
+}
+
+func TestActiveCLICredentialCanRotateWithoutDashboardSession(t *testing.T) {
+	oldToken := "pmcli_" + strings.Repeat("a", 64)
+	newToken := "pmcli_" + strings.Repeat("b", 43)
+	store := &cliAuthAPIStore{
+		tokenHash:  hashCLISecret(oldToken),
+		credential: cliauth.Credential{ID: "credential-a", NetworkIDs: []string{"network-a", "network-b"}},
+	}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	body, err := json.Marshal(map[string]any{"version": 1, "rotation_id": strings.Repeat("a", 24), "new_credential": newToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRequest := func() *http.Request {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/networks/network-a/cli/credentials/rotate", strings.NewReader(string(body)))
+		request.Header.Set("Authorization", "Bearer "+oldToken)
+		request.Header.Set("Content-Type", "application/json")
+		return request
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, newRequest())
+	if response.Code != http.StatusOK || store.tokenHash != hashCLISecret(newToken) || !containsNetwork(store.credential.NetworkIDs, "network-b") {
+		t.Fatalf("credential rotation response = %d %s; token hash=%q", response.Code, response.Body, store.tokenHash)
+	}
+	if strings.Contains(response.Body.String(), newToken) {
+		t.Fatal("rotation response returned the credential secret")
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, newRequest())
+	if response.Code != http.StatusOK || store.tokenHash != hashCLISecret(newToken) {
+		t.Fatalf("idempotent rotation retry response = %d %s", response.Code, response.Body)
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, newRequest())
+	if response.Code != http.StatusOK {
+		t.Fatalf("exact rotation replay route response = %d %s", response.Code, response.Body)
+	}
+	differentBody, err := json.Marshal(map[string]any{"version": 1, "rotation_id": strings.Repeat("d", 24), "new_credential": "pmcli_" + strings.Repeat("c", 43)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = differentBody
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, newRequest())
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("different rotation using previous credential response = %d %s", response.Code, response.Body)
 	}
 }
 
@@ -603,11 +712,14 @@ type cliAuthAPIStore struct {
 	request                     cliauth.Request
 	credential                  cliauth.Credential
 	tokenHash                   string
+	previousTokenHash           string
+	rotationID                  string
 	credentials                 []cliauth.Credential
 	lastListedUsername          string
 	revokedUsername             string
 	credentialAuthLookups       int
-	activeCredentialTokenHashes []string
+	activeCredentialTokenHashes []cliauth.CredentialTokenHash
+	previousTokenExpiresAt      time.Time
 	tokenHashRestoreErr         error
 	restoreStarted              chan struct{}
 }
@@ -651,8 +763,33 @@ func (s *cliAuthAPIStore) ExchangeCLIAuthCode(_ context.Context, codeHash, chall
 	}
 	s.request.Status = "consumed"
 	s.tokenHash = tokenHash
+	s.previousTokenHash = ""
+	s.rotationID = ""
 	s.credential = cliauth.Credential{ID: credentialID, Username: s.request.Username, Name: s.request.DeviceName, NetworkIDs: s.request.NetworkIDs, CreatedAt: now}
 	return s.credential, nil
+}
+
+func (s *cliAuthAPIStore) RotateCLICredential(_ context.Context, currentHash, replacementHash, rotationID, networkID string, now time.Time) (cliauth.Credential, error) {
+	if !containsNetwork(s.credential.NetworkIDs, networkID) {
+		return cliauth.Credential{}, cliauth.ErrNotFound
+	}
+	if currentHash != s.tokenHash && currentHash != s.previousTokenHash {
+		return cliauth.Credential{}, cliauth.ErrNotFound
+	}
+	if s.tokenHash == replacementHash && s.rotationID == rotationID && s.previousTokenHash == currentHash {
+		return s.credential, nil
+	}
+	if s.tokenHash != currentHash {
+		return cliauth.Credential{}, cliauth.ErrNotFound
+	}
+	if s.tokenHash != currentHash {
+		return cliauth.Credential{}, cliauth.ErrNotFound
+	}
+	s.previousTokenHash, s.tokenHash, s.rotationID = currentHash, replacementHash, rotationID
+	s.previousTokenExpiresAt = now.Add(cliauth.CredentialRotationGrace)
+	result := s.credential
+	result.PreviousTokenExpiresAt = s.previousTokenExpiresAt
+	return result, nil
 }
 
 func (s *cliAuthAPIStore) ListCLICredentials(_ context.Context, username string) ([]cliauth.Credential, error) {
@@ -676,18 +813,26 @@ func (s *cliAuthAPIStore) RevokeCLICredential(_ context.Context, id, username st
 	return cliauth.ErrNotFound
 }
 
-func (s *cliAuthAPIStore) AuthenticateCLICredential(_ context.Context, tokenHash, networkID string, _ time.Time) (bool, error) {
+func (s *cliAuthAPIStore) AuthenticateCLICredential(_ context.Context, tokenHash, networkID string, now time.Time) (bool, error) {
 	s.credentialAuthLookups++
-	return tokenHash == s.tokenHash && containsNetwork(s.credential.NetworkIDs, networkID), nil
+	previousValid := tokenHash == s.previousTokenHash && now.Before(s.previousTokenExpiresAt)
+	return (tokenHash == s.tokenHash || previousValid) && containsNetwork(s.credential.NetworkIDs, networkID), nil
 }
 
-func (s *cliAuthAPIStore) ActiveCLICredentialTokenHashes(ctx context.Context, _ int) ([]string, error) {
+func (s *cliAuthAPIStore) ActiveCLICredentialTokenHashes(ctx context.Context, _ int) ([]cliauth.CredentialTokenHash, error) {
 	if s.restoreStarted != nil {
 		close(s.restoreStarted)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return s.activeCredentialTokenHashes, s.tokenHashRestoreErr
+	if s.tokenHashRestoreErr != nil || len(s.activeCredentialTokenHashes) > 0 {
+		return s.activeCredentialTokenHashes, s.tokenHashRestoreErr
+	}
+	hashes := []cliauth.CredentialTokenHash{{Hash: s.tokenHash}}
+	if s.previousTokenHash != "" && time.Now().Before(s.previousTokenExpiresAt) {
+		hashes = append(hashes, cliauth.CredentialTokenHash{Hash: s.previousTokenHash, ExpiresAt: s.previousTokenExpiresAt})
+	}
+	return hashes, nil
 }
 
 func containsNetwork(networks []string, target string) bool {

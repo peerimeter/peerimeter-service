@@ -6,6 +6,7 @@ import (
 )
 
 const MaxActiveCredentials = 65536
+const CredentialRotationGrace = 5 * time.Minute
 
 var (
 	ErrNotFound        = errors.New("CLI authorization resource not found")
@@ -28,13 +29,19 @@ type Request struct {
 }
 
 type Credential struct {
-	ID                string
-	Username          string
-	Name              string
-	NetworkIDs        []string
-	CreatedAt         time.Time
-	LastUsedAt        *time.Time
-	RevokedAt         *time.Time
-	TokenHash         string
-	ReplacedTokenHash string
+	ID                     string
+	Username               string
+	Name                   string
+	NetworkIDs             []string
+	CreatedAt              time.Time
+	LastUsedAt             *time.Time
+	RevokedAt              *time.Time
+	TokenHash              string
+	ReplacedTokenHash      string
+	PreviousTokenExpiresAt time.Time
+}
+
+type CredentialTokenHash struct {
+	Hash      string
+	ExpiresAt time.Time
 }

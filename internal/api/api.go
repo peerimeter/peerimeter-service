@@ -58,7 +58,7 @@ type API struct {
 	cliExchangeMu            sync.Mutex
 	cliExchangeIPs           map[string]cliExchangeWindow
 	cliCredentialAuthKeys    map[string]cliExchangeWindow
-	cliKnownCredentialHashes map[string]struct{}
+	cliKnownCredentialHashes map[string]time.Time
 	cliCredentialLookupIPs   map[string]cliExchangeWindow
 	cliCredentialRestoreAt   time.Time
 	cliCredentialHashesReady bool
@@ -72,6 +72,7 @@ type CLIAuthStore interface {
 	ApproveCLIAuthorization(context.Context, string, string, string, []string, string, time.Time) error
 	DenyCLIAuthorization(context.Context, string, time.Time) error
 	ExchangeCLIAuthCode(context.Context, string, string, string, string, string, time.Time) (cliauth.Credential, error)
+	RotateCLICredential(context.Context, string, string, string, string, time.Time) (cliauth.Credential, error)
 	ListCLICredentials(context.Context, string) ([]cliauth.Credential, error)
 	RevokeCLICredential(context.Context, string, string, time.Time) error
 	AuthenticateCLICredential(context.Context, string, string, time.Time) (bool, error)
@@ -83,7 +84,7 @@ type CLIIdentityStore interface {
 }
 
 type CLICredentialHashStore interface {
-	ActiveCLICredentialTokenHashes(context.Context, int) ([]string, error)
+	ActiveCLICredentialTokenHashes(context.Context, int) ([]cliauth.CredentialTokenHash, error)
 }
 
 type CLICredentialRevocationHashStore interface {
@@ -144,7 +145,7 @@ func NewWithAuth(options Options) http.Handler {
 	if dashboardURL == "" {
 		dashboardURL = strings.TrimRight(publicURL, "/")
 	}
-	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]struct{}), cliCredentialLookupIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
+	a := &API{key: key, publicURL: strings.TrimRight(publicURL, "/"), dashboardURL: strings.TrimRight(dashboardURL, "/"), requireHTTPS: requireHTTPS, store: store, logger: logger, releaseCatalog: newReleaseCatalogCache(), allowedOrigins: make(map[string]bool), passwordLogin: authOptions.PasswordLogin, sessionSecret: sessionSecret, cliExchangeIPs: make(map[string]cliExchangeWindow), cliCredentialAuthKeys: make(map[string]cliExchangeWindow), cliKnownCredentialHashes: make(map[string]time.Time), cliCredentialLookupIPs: make(map[string]cliExchangeWindow), trustedProxyCIDRs: parseTrustedProxyCIDRs(options.TrustedProxyCIDRs)}
 	a.restoreCLICredentialHashes(context.Background())
 	if authOptions.GitHub.Enabled() {
 		a.auth = authOptions.GitHubAuth
@@ -210,6 +211,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Patch("/api/v1/networks/{networkID}/nodes/{nodeID}", a.patchNode)
 		r.With(a.authenticateManagement).Delete("/api/v1/networks/{networkID}/nodes/{nodeID}", a.deleteNode)
 	})
+	r.Post("/api/v1/networks/{networkID}/cli/credentials/rotate", a.rotateCLICredential)
 	return r
 }
 

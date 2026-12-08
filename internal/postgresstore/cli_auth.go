@@ -31,15 +31,18 @@ type cliAuthorizationRow struct {
 func (cliAuthorizationRow) TableName() string { return "cli_authorizations" }
 
 type cliCredentialRow struct {
-	ID         string `gorm:"primaryKey"`
-	DeviceID   string
-	TokenHash  string
-	Username   string
-	DeviceName string
-	NetworkIDs datatypes.JSON
-	CreatedAt  time.Time
-	LastUsedAt *time.Time
-	RevokedAt  *time.Time
+	ID                     string `gorm:"primaryKey"`
+	DeviceID               string
+	TokenHash              string
+	PreviousTokenHash      string
+	PreviousTokenExpiresAt *time.Time
+	RotationID             string
+	Username               string
+	DeviceName             string
+	NetworkIDs             datatypes.JSON
+	CreatedAt              time.Time
+	LastUsedAt             *time.Time
+	RevokedAt              *time.Time
 }
 
 func (cliCredentialRow) TableName() string { return "cli_credentials" }
@@ -152,6 +155,7 @@ func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, ca
 			replacedTokenHash = row.TokenHash
 			if err := tx.Model(&row).Updates(map[string]any{
 				"token_hash": tokenHash, "device_name": authorization.DeviceName,
+				"previous_token_hash": nil, "previous_token_expires_at": nil, "rotation_id": nil,
 				"network_ids": datatypes.JSON(encoded), "last_used_at": nil,
 			}).Error; err != nil {
 				return err
@@ -187,6 +191,60 @@ func (s *Store) ExchangeCLIAuthCode(ctx context.Context, codeHash, challenge, ca
 func cliCredentialLockKey(username, deviceID string) (string, error) {
 	key, err := json.Marshal([]string{username, deviceID})
 	return string(key), err
+}
+
+func (s *Store) RotateCLICredential(ctx context.Context, currentHash, replacementHash, rotationID, networkID string, now time.Time) (cliauth.Credential, error) {
+	var result cliauth.Credential
+	scope, err := json.Marshal([]string{networkID})
+	if err != nil {
+		return result, err
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row cliCredentialRow
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("revoked_at IS NULL AND network_ids @> ?::jsonb AND (token_hash = ? OR previous_token_hash = ?)", string(scope), currentHash, currentHash).
+			First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return cliauth.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if row.TokenHash == replacementHash {
+			if row.RotationID != rotationID || row.PreviousTokenHash != currentHash {
+				return cliauth.ErrNotFound
+			}
+		} else {
+			if row.TokenHash != currentHash {
+				return cliauth.ErrNotFound
+			}
+			expiresAt := now.Add(cliauth.CredentialRotationGrace)
+			replacedHash := row.PreviousTokenHash
+			if err := tx.Model(&row).Updates(map[string]any{
+				"token_hash": replacementHash, "previous_token_hash": currentHash,
+				"previous_token_expires_at": expiresAt, "rotation_id": rotationID, "last_used_at": now,
+			}).Error; err != nil {
+				return err
+			}
+			row.TokenHash, row.PreviousTokenHash, row.PreviousTokenExpiresAt, row.RotationID = replacementHash, currentHash, &expiresAt, rotationID
+			var networkIDs []string
+			if err := json.Unmarshal(row.NetworkIDs, &networkIDs); err != nil {
+				return err
+			}
+			result = cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt, ReplacedTokenHash: replacedHash, PreviousTokenExpiresAt: expiresAt}
+			return nil
+		}
+		var networkIDs []string
+		if err := json.Unmarshal(row.NetworkIDs, &networkIDs); err != nil {
+			return err
+		}
+		result = cliauth.Credential{ID: row.ID, Username: row.Username, Name: row.DeviceName, NetworkIDs: networkIDs, CreatedAt: row.CreatedAt}
+		if row.PreviousTokenExpiresAt != nil {
+			result.PreviousTokenExpiresAt = *row.PreviousTokenExpiresAt
+		}
+		return nil
+	})
+	return result, err
 }
 
 func (s *Store) ListCLICredentials(ctx context.Context, username string) ([]cliauth.Credential, error) {
@@ -279,7 +337,7 @@ func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networ
 	var credential cliCredentialRow
 	err = s.db.WithContext(ctx).
 		Select("id").
-		Where("token_hash = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, string(scope)).
+		Where("(token_hash = ? OR (previous_token_hash = ? AND previous_token_expires_at > ?)) AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, tokenHash, now, string(scope)).
 		First(&credential).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
@@ -288,22 +346,34 @@ func (s *Store) AuthenticateCLICredential(ctx context.Context, tokenHash, networ
 		return false, err
 	}
 	if err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
-		Where("id = ? AND token_hash = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, now.Add(-time.Minute)).
+		Where("id = ? AND (token_hash = ? OR (previous_token_hash = ? AND previous_token_expires_at > ?)) AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, tokenHash, now, now.Add(-time.Minute)).
 		Update("last_used_at", now).Error; err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (s *Store) ActiveCLICredentialTokenHashes(ctx context.Context, limit int) ([]string, error) {
+func (s *Store) ActiveCLICredentialTokenHashes(ctx context.Context, limit int) ([]cliauth.CredentialTokenHash, error) {
 	if limit <= 0 {
-		return []string{}, nil
+		return []cliauth.CredentialTokenHash{}, nil
 	}
-	var hashes []string
-	err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
-		Where("revoked_at IS NULL").Order("created_at DESC").Limit(limit).
-		Pluck("token_hash", &hashes).Error
-	return hashes, err
+	var rows []cliCredentialRow
+	err := s.db.WithContext(ctx).Where("revoked_at IS NULL").Order("created_at DESC").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	hashes := make([]cliauth.CredentialTokenHash, 0, min(limit, len(rows)*2))
+	for _, row := range rows {
+		if len(hashes) == limit {
+			break
+		}
+		hashes = append(hashes, cliauth.CredentialTokenHash{Hash: row.TokenHash})
+		if row.PreviousTokenHash != "" && row.PreviousTokenExpiresAt != nil && now.Before(*row.PreviousTokenExpiresAt) && len(hashes) < limit {
+			hashes = append(hashes, cliauth.CredentialTokenHash{Hash: row.PreviousTokenHash, ExpiresAt: *row.PreviousTokenExpiresAt})
+		}
+	}
+	return hashes, nil
 }
 
 func (s *Store) CLICredentialTokenHash(ctx context.Context, id string) (string, error) {
@@ -330,7 +400,7 @@ func (s *Store) ResolveCLICredential(ctx context.Context, tokenHash, networkID s
 	var credential cliCredentialRow
 	err = s.db.WithContext(ctx).
 		Select("id", "device_id").
-		Where("token_hash = ? AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, string(scope)).
+		Where("(token_hash = ? OR (previous_token_hash = ? AND previous_token_expires_at > ?)) AND revoked_at IS NULL AND network_ids @> ?::jsonb", tokenHash, tokenHash, now, string(scope)).
 		First(&credential).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", false, nil
@@ -339,7 +409,7 @@ func (s *Store) ResolveCLICredential(ctx context.Context, tokenHash, networkID s
 		return "", false, err
 	}
 	if err := s.db.WithContext(ctx).Model(&cliCredentialRow{}).
-		Where("id = ? AND token_hash = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, now.Add(-time.Minute)).
+		Where("id = ? AND (token_hash = ? OR (previous_token_hash = ? AND previous_token_expires_at > ?)) AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?)", credential.ID, tokenHash, tokenHash, now, now.Add(-time.Minute)).
 		Update("last_used_at", now).Error; err != nil {
 		return "", false, err
 	}
