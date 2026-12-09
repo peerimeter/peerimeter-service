@@ -92,12 +92,15 @@ func (a *API) ensureMaintenanceNetwork(ctx context.Context, parentNetworkID stri
 	if _, exists := networks[maintID]; exists {
 		// Fallback to a unique suffix if a non-maintenance network already claimed -maint.
 		for i := 1; i < 100; i++ {
-			candidate := maintID + "-" + strconv.Itoa(i)
-			if len(candidate) <= 128 {
-				if _, taken := networks[candidate]; !taken {
-					maintID = candidate
-					break
-				}
+			suffix := "-" + strconv.Itoa(i)
+			base := maintID
+			if len(base)+len(suffix) > 128 {
+				base = base[:128-len(suffix)]
+			}
+			candidate := base + suffix
+			if _, taken := networks[candidate]; !taken {
+				maintID = candidate
+				break
 			}
 		}
 	}

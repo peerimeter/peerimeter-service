@@ -93,6 +93,10 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 		if _, hasBastion := current["maintenance_bastion"]; !hasBastion && len(old["maintenance_bastion"]) > 0 {
 			current["maintenance_bastion"] = append(json.RawMessage(nil), old["maintenance_bastion"]...)
 		}
+		if !hasNonEmptyString(current["maintenance_tunnel_address"]) && hasNonEmptyString(old["maintenance_tunnel_address"]) &&
+			hasNonEmptyString(current["maintenance_public_key"]) && samePublicKey(old["maintenance_public_key"], current["maintenance_public_key"]) {
+			current["maintenance_tunnel_address"] = append(json.RawMessage(nil), old["maintenance_tunnel_address"]...)
+		}
 	} else {
 		address, err := nextAvailableAddress(metadata, registrations)
 		if err != nil {
