@@ -328,8 +328,9 @@ type nodeRegistration struct {
 	PublicKey             string                              `json:"public_key"`
 	RevocationKey         string                              `json:"revocation_key,omitempty"`
 	ListenPort            int                                 `json:"listen_port"`
-	PrimaryInterface      string                              `json:"primary_interface"`
-	LocalAddresses        []string                            `json:"local_addresses"`
+	PrimaryInterface         string                              `json:"primary_interface"`
+	InterfaceName            string                              `json:"interface_name,omitempty"`
+	LocalAddresses           []string                            `json:"local_addresses"`
 	PublicEndpoint        string                              `json:"public_endpoint,omitempty"`
 	EndpointCandidate     *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
 	OS                    string                              `json:"os,omitempty"`
@@ -343,8 +344,9 @@ type nodeRegistration struct {
 	WireGuardBackend      string                              `json:"wireguard_backend,omitempty"`
 	STUNSocket            string                              `json:"stun_socket,omitempty"`
 	TermuxAppVersion      string                              `json:"termux_app_version,omitempty"`
-	MaintenancePublicKey  string                              `json:"maintenance_public_key,omitempty"`
-	MaintenanceListenPort int                                 `json:"maintenance_listen_port,omitempty"`
+	MaintenancePublicKey     string                              `json:"maintenance_public_key,omitempty"`
+	MaintenanceInterfaceName string                              `json:"maintenance_interface_name,omitempty"`
+	MaintenanceListenPort    int                                 `json:"maintenance_listen_port,omitempty"`
 	MaintenanceBastion    *bool                               `json:"maintenance_bastion,omitempty"`
 	MaintenanceActive     *bool                               `json:"maintenance_active,omitempty"`
 }

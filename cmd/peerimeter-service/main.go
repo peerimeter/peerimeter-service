@@ -23,11 +23,11 @@ import (
 const defaultFileStoreQueueSize = 128
 
 func runServer() error {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.SlogLevel()}))
 	store, closeStore, err := openStore(cfg, logger)
 	if err != nil {
 		return err
