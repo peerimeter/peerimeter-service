@@ -13,22 +13,26 @@ import (
 )
 
 type agentUpdateJobRow struct {
-	ID            string `gorm:"primaryKey"`
-	NetworkID     string
-	NodeID        string
-	ReleaseTag    string
-	OS            string
-	Arch          string
-	ArtifactSHA   string `gorm:"column:artifact_sha256"`
-	State         string
-	RequestedBy   string
-	QueuedAt      time.Time
-	ExpiresAt     time.Time
-	ClaimedAt     *time.Time
-	UpdatedAt     time.Time
-	Error         *string
-	ResultVersion *string
-	Attempt       int
+	ID                       string `gorm:"primaryKey"`
+	NetworkID                string
+	NodeID                   string
+	ReleaseTag               string
+	OS                       string
+	Arch                     string
+	ArtifactSHA              string `gorm:"column:artifact_sha256"`
+	State                    string
+	ProtectionMode           string
+	BastionNodeID            *string
+	RequestedBy              string
+	QueuedAt                 time.Time
+	ExpiresAt                time.Time
+	ClaimedAt                *time.Time
+	UpdatedAt                time.Time
+	MaintenanceLastHandshake *time.Time `gorm:"column:maintenance_last_handshake_at"`
+	MainLastHandshake        *time.Time `gorm:"column:main_last_handshake_at"`
+	Error                    *string
+	ResultVersion            *string
+	Attempt                  int
 }
 
 func (agentUpdateJobRow) TableName() string { return "agent_update_jobs" }
@@ -63,9 +67,19 @@ func (s *Store) CreateAgentUpdateJobs(ctx context.Context, jobs []agentupdate.Jo
 			if err := expireAgentUpdateJobs(tx, "network_id = ? AND node_id = ?", []any{job.NetworkID, job.NodeID}, job.QueuedAt); err != nil {
 				return err
 			}
+			protectionMode := job.ProtectionMode
+			if protectionMode == "" {
+				protectionMode = agentupdate.ProtectionModeNone
+			}
+			var bastionNodeID *string
+			if job.BastionNodeID != "" {
+				v := job.BastionNodeID
+				bastionNodeID = &v
+			}
 			row := agentUpdateJobRow{
 				ID: job.ID, NetworkID: job.NetworkID, NodeID: job.NodeID, ReleaseTag: job.ReleaseTag,
 				OS: job.OS, Arch: job.Arch, ArtifactSHA: job.ArtifactSHA, State: job.State,
+				ProtectionMode: protectionMode, BastionNodeID: bastionNodeID,
 				RequestedBy: job.RequestedBy, QueuedAt: job.QueuedAt, ExpiresAt: job.ExpiresAt,
 				UpdatedAt: job.UpdatedAt, Attempt: 1,
 			}
@@ -171,6 +185,10 @@ func expireAgentUpdateJobs(tx *gorm.DB, scope string, args []any, now time.Time)
 }
 
 func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, jobID string, attempt int, state, safeError, resultVersion string, now time.Time) (agentupdate.Job, error) {
+	return s.UpdateAgentUpdateJobWithHandshakes(ctx, networkID, nodeID, jobID, attempt, state, safeError, resultVersion, nil, nil, now)
+}
+
+func (s *Store) UpdateAgentUpdateJobWithHandshakes(ctx context.Context, networkID, nodeID, jobID string, attempt int, state, safeError, resultVersion string, maintenanceHandshake, mainHandshake *time.Time, now time.Time) (agentupdate.Job, error) {
 	var updated agentUpdateJobRow
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current agentUpdateJobRow
@@ -197,6 +215,28 @@ func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, job
 			if currentError != safeError || (resultVersion != "" && currentResultVersion != resultVersion) {
 				return agentupdate.ErrConflict
 			}
+			tsUpdates := map[string]any{}
+			if maintenanceHandshake != nil {
+				ts := maintenanceHandshake.UTC()
+				if current.MaintenanceLastHandshake == nil || ts.After(*current.MaintenanceLastHandshake) {
+					tsUpdates["maintenance_last_handshake_at"] = ts
+					current.MaintenanceLastHandshake = &ts
+				}
+			}
+			if mainHandshake != nil {
+				ts := mainHandshake.UTC()
+				if current.MainLastHandshake == nil || ts.After(*current.MainLastHandshake) {
+					tsUpdates["main_last_handshake_at"] = ts
+					current.MainLastHandshake = &ts
+				}
+			}
+			if len(tsUpdates) > 0 {
+				tsUpdates["updated_at"] = now
+				if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(tsUpdates).Error; err != nil {
+					return err
+				}
+				current.UpdatedAt = now
+			}
 			updated = current
 			return nil
 		}
@@ -211,6 +251,16 @@ func (s *Store) UpdateAgentUpdateJob(ctx context.Context, networkID, nodeID, job
 		}
 		if resultVersion != "" {
 			updates["result_version"] = resultVersion
+		}
+		if maintenanceHandshake != nil {
+			ts := maintenanceHandshake.UTC()
+			updates["maintenance_last_handshake_at"] = ts
+			current.MaintenanceLastHandshake = &ts
+		}
+		if mainHandshake != nil {
+			ts := mainHandshake.UTC()
+			updates["main_last_handshake_at"] = ts
+			current.MainLastHandshake = &ts
 		}
 		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(updates).Error; err != nil {
 			return err
@@ -252,7 +302,7 @@ func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor
 			}
 			return err
 		}
-		if current.State != "failed" && current.State != "expired" {
+		if current.State != "failed" && current.State != "expired" && current.State != "rolled_back" && current.State != "released" {
 			return agentupdate.ErrConflict
 		}
 		var newer int64
@@ -264,12 +314,15 @@ func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor
 		}
 		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(map[string]any{
 			"state": "queued", "requested_by": actor, "queued_at": now, "expires_at": expiresAt,
-			"updated_at": now, "claimed_at": nil, "error": nil, "result_version": nil, "attempt": gorm.Expr("attempt + 1"),
+			"updated_at": now, "claimed_at": nil, "error": nil, "result_version": nil,
+			"maintenance_last_handshake_at": nil, "main_last_handshake_at": nil,
+			"attempt": gorm.Expr("attempt + 1"),
 		}).Error; err != nil {
 			return err
 		}
 		current.State, current.RequestedBy, current.QueuedAt, current.ExpiresAt, current.UpdatedAt = "queued", actor, now, expiresAt, now
 		current.ClaimedAt, current.Error, current.ResultVersion, current.Attempt = nil, nil, nil, current.Attempt+1
+		current.MaintenanceLastHandshake, current.MainLastHandshake = nil, nil
 		retried = current
 		return appendAgentUpdateAudit(tx, current.job(), actor, "retried", now)
 	})
@@ -280,6 +333,36 @@ func (s *Store) RetryAgentUpdateJob(ctx context.Context, networkID, jobID, actor
 		return agentupdate.Job{}, err
 	}
 	return retried.job(), nil
+}
+
+// ReleaseAgentUpdateMaintenance releases a retained maintenance tunnel after operator intervention.
+func (s *Store) ReleaseAgentUpdateMaintenance(ctx context.Context, networkID, jobID, actor string, now time.Time) (agentupdate.Job, error) {
+	var released agentUpdateJobRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current agentUpdateJobRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND network_id = ?", jobID, networkID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return agentupdate.ErrNotFound
+			}
+			return err
+		}
+		if current.State != "maintenance_retained" {
+			return agentupdate.ErrConflict
+		}
+		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(map[string]any{
+			"state":      "released",
+			"updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		current.State, current.UpdatedAt = "released", now
+		released = current
+		return appendAgentUpdateAudit(tx, current.job(), actor, "maintenance_released", now)
+	})
+	if err != nil {
+		return agentupdate.Job{}, err
+	}
+	return released.job(), nil
 }
 
 func (s *Store) ConsumeAgentUpdateProofNonce(ctx context.Context, networkID, nodeID, nonce string, now time.Time) (bool, error) {
@@ -306,10 +389,13 @@ func isUniqueViolation(err error) bool {
 
 func validJobTransition(current, next string) bool {
 	transitions := map[string][]string{
-		"downloading": {"verifying", "failed"},
-		"verifying":   {"installing", "failed"},
-		"installing":  {"restarting", "succeeded", "failed", "rolled_back"},
-		"restarting":  {"succeeded", "failed", "rolled_back"},
+		"downloading":                    {"maintenance_starting", "verifying", "failed"},
+		"maintenance_starting":           {"awaiting_maintenance_handshake", "failed", "maintenance_retained"},
+		"awaiting_maintenance_handshake": {"verifying", "downloading", "failed", "maintenance_retained"},
+		"verifying":                      {"installing", "failed", "maintenance_retained"},
+		"installing":                     {"restarting", "awaiting_main_handshake", "succeeded", "failed", "rolled_back", "maintenance_retained"},
+		"restarting":                     {"awaiting_main_handshake", "succeeded", "failed", "rolled_back", "maintenance_retained"},
+		"awaiting_main_handshake":        {"succeeded", "maintenance_retained", "failed", "rolled_back"},
 	}
 	for _, allowed := range transitions[current] {
 		if allowed == next {
@@ -323,8 +409,13 @@ func (row agentUpdateJobRow) job() agentupdate.Job {
 	job := agentupdate.Job{
 		ID: row.ID, Version: agentupdate.APIVersion, NetworkID: row.NetworkID, NodeID: row.NodeID,
 		ReleaseTag: row.ReleaseTag, OS: row.OS, Arch: row.Arch, ArtifactSHA: row.ArtifactSHA,
-		State: row.State, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
-		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt, Attempt: row.Attempt,
+		State: row.State, ProtectionMode: row.ProtectionMode, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
+		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt,
+		MaintenanceLastHandshake: row.MaintenanceLastHandshake, MainLastHandshake: row.MainLastHandshake,
+		Attempt: row.Attempt,
+	}
+	if row.BastionNodeID != nil {
+		job.BastionNodeID = *row.BastionNodeID
 	}
 	if row.Error != nil {
 		job.Error = *row.Error

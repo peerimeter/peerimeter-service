@@ -110,6 +110,11 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	canonical, _ := json.Marshal(registration)
+	if withMaint, maintErr := a.assignMaintenanceAddressIfNeeded(ctx, networkID, nodeID, canonical); maintErr == nil {
+		canonical = withMaint
+	} else if !errors.Is(maintErr, configstore.ErrNotFound) {
+		a.logger.WarnContext(ctx, "assign maintenance address", "network_id", networkID, "node_id", nodeID, "error", maintErr)
+	}
 	value, err := a.store.RegisterNode(ctx, networkID, nodeID, canonical)
 	if err != nil {
 		switch {
@@ -202,6 +207,12 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	}
 	if registration.KeepAlive != nil && (*registration.KeepAlive < 0 || *registration.KeepAlive > 65535) {
 		return validationIssue{code: "invalid_keepalive", field: "keepalive"}
+	}
+	if registration.MaintenancePublicKey != "" && !validWireGuardKey(registration.MaintenancePublicKey) {
+		return validationIssue{code: "invalid_maintenance_public_key", field: "maintenance_public_key"}
+	}
+	if registration.MaintenanceListenPort != 0 && !validListenPort(registration.MaintenanceListenPort) {
+		return validationIssue{code: "invalid_maintenance_listen_port", field: "maintenance_listen_port"}
 	}
 	return validationIssue{}
 }
@@ -328,8 +339,11 @@ type nodeRegistration struct {
 	AgentUpdateSupported bool                                `json:"agent_update_supported"`
 	WireGuardEngine      string                              `json:"wireguard_engine,omitempty"`
 	WireGuardBackend     string                              `json:"wireguard_backend,omitempty"`
-	STUNSocket           string                              `json:"stun_socket,omitempty"`
-	TermuxAppVersion     string                              `json:"termux_app_version,omitempty"`
+	STUNSocket            string                              `json:"stun_socket,omitempty"`
+	TermuxAppVersion      string                              `json:"termux_app_version,omitempty"`
+	MaintenancePublicKey  string                              `json:"maintenance_public_key,omitempty"`
+	MaintenanceListenPort int                                 `json:"maintenance_listen_port,omitempty"`
+	MaintenanceBastion    *bool                               `json:"maintenance_bastion,omitempty"`
 }
 
 func networkToken(key, networkID string) string {

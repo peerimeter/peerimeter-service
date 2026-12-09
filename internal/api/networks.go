@@ -12,10 +12,12 @@ import (
 )
 
 type networkRequest struct {
-	Version int    `json:"version"`
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	CIDR    string `json:"cidr"`
+	Version         int    `json:"version"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	CIDR            string `json:"cidr"`
+	Kind            string `json:"kind,omitempty"`
+	ParentNetworkID string `json:"parent_network_id,omitempty"`
 }
 
 func (a *API) listNetworks(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +72,11 @@ func (a *API) createNetwork(w http.ResponseWriter, r *http.Request) {
 		}
 		a.writePutResult(w, err)
 		return
+	}
+	if request.Kind != "maintenance" {
+		if _, _, maintErr := a.ensureMaintenanceNetwork(r.Context(), request.ID); maintErr != nil {
+			a.logger.WarnContext(r.Context(), "provision companion maintenance network", "network_id", request.ID, "error", maintErr)
+		}
 	}
 	w.WriteHeader(http.StatusCreated)
 }

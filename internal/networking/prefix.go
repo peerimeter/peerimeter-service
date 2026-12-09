@@ -87,3 +87,14 @@ func isPrivateIPv4(prefix netip.Prefix) bool {
 	}
 	return false
 }
+
+// NextMaintenancePrefix returns the first non-overlapping /24 under 10.250.0.0/16.
+func NextMaintenancePrefix(existing []json.RawMessage) (netip.Prefix, error) {
+	for third := 0; third < 256; third++ {
+		candidate := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 250, byte(third), 0}), 24)
+		if !HasOverlappingNetwork(candidate, existing) {
+			return candidate, nil
+		}
+	}
+	return netip.Prefix{}, errInvalidPrefix
+}

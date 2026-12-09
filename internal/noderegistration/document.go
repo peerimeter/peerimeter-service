@@ -60,6 +60,12 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 		if samePublicKey(old["public_key"], current["public_key"]) {
 			return nil, ErrDuplicateKey
 		}
+		if hasNonEmptyString(current["maintenance_public_key"]) && samePublicKey(old["maintenance_public_key"], current["maintenance_public_key"]) {
+			return nil, ErrDuplicateKey
+		}
+		if hasNonEmptyString(current["maintenance_tunnel_address"]) && samePublicKey(old["maintenance_tunnel_address"], current["maintenance_tunnel_address"]) {
+			return nil, ErrAddressConflict
+		}
 		if hasSamePublicEndpoint(old, current) {
 			return nil, ErrDuplicateEndpoint
 		}
@@ -84,6 +90,9 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 			return nil, ErrRevocationKeyConflict
 		}
 		preserveExistingAddress(current, previous)
+		if _, hasBastion := current["maintenance_bastion"]; !hasBastion && len(old["maintenance_bastion"]) > 0 {
+			current["maintenance_bastion"] = append(json.RawMessage(nil), old["maintenance_bastion"]...)
+		}
 	} else {
 		address, err := nextAvailableAddress(metadata, registrations)
 		if err != nil {
@@ -130,6 +139,78 @@ func samePublicKey(first, second json.RawMessage) bool {
 		return bytes.Equal(first, second)
 	}
 	return firstValue == secondValue
+}
+
+func hasNonEmptyString(raw json.RawMessage) bool {
+	var v string
+	return len(raw) > 0 && json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != ""
+}
+
+// AssignMaintenanceAddress allocates or preserves a non-overlapping IPv4 address
+// from maintenanceMetadata for a node that registered a maintenance_public_key.
+func AssignMaintenanceAddress(doc json.RawMessage, maintenanceMetadata json.RawMessage, registrations map[string]json.RawMessage, nodeID string) (json.RawMessage, error) {
+	var current map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &current); err != nil || current == nil {
+		return nil, ErrInvalidRegistration
+	}
+	if !hasNonEmptyString(current["maintenance_public_key"]) {
+		delete(current, "maintenance_tunnel_address")
+		return json.Marshal(current)
+	}
+	prefix, err := networking.NetworkPrefix(maintenanceMetadata)
+	if err != nil {
+		return nil, ErrInvalidAddressPool
+	}
+	if previous, exists := registrations[nodeID]; exists {
+		var old map[string]json.RawMessage
+		if json.Unmarshal(previous, &old) == nil && len(old["maintenance_tunnel_address"]) > 0 {
+			var addrStr string
+			if json.Unmarshal(old["maintenance_tunnel_address"], &addrStr) == nil {
+				if addr, parseErr := netip.ParseAddr(addrStr); parseErr == nil && networking.ValidHostAddress(prefix, addr) {
+					current["maintenance_tunnel_address"] = old["maintenance_tunnel_address"]
+					return json.Marshal(current)
+				}
+			}
+		}
+	}
+	used := make(map[netip.Addr]bool, len(registrations))
+	for otherID, previous := range registrations {
+		if otherID == nodeID {
+			continue
+		}
+		var old map[string]json.RawMessage
+		if json.Unmarshal(previous, &old) != nil {
+			continue
+		}
+		var addrStr string
+		if json.Unmarshal(old["maintenance_tunnel_address"], &addrStr) != nil {
+			continue
+		}
+		if addr, parseErr := netip.ParseAddr(addrStr); parseErr == nil {
+			used[addr] = true
+		}
+	}
+	addr, ok := networking.NextAddress(prefix, used)
+	if !ok {
+		return nil, ErrNoAddress
+	}
+	encoded, _ := json.Marshal(addr.String())
+	current["maintenance_tunnel_address"] = encoded
+	return json.Marshal(current)
+}
+
+// UpdateMaintenanceBastion sets or clears the maintenance_bastion flag on a registration document.
+func UpdateMaintenanceBastion(doc json.RawMessage, bastion bool) (json.RawMessage, error) {
+	var current map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &current); err != nil || current == nil {
+		return nil, ErrInvalidRegistration
+	}
+	encoded, err := json.Marshal(bastion)
+	if err != nil {
+		return nil, err
+	}
+	current["maintenance_bastion"] = encoded
+	return json.Marshal(current)
 }
 
 func preserveExistingAddress(current map[string]json.RawMessage, previous json.RawMessage) {
