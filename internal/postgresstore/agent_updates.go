@@ -395,12 +395,14 @@ func isUniqueViolation(err error) bool {
 func validJobTransition(current, next string) bool {
 	transitions := map[string][]string{
 		"downloading":                    {"maintenance_starting", "verifying", "failed"},
-		"maintenance_starting":           {"awaiting_maintenance_handshake", "failed", "maintenance_retained"},
+		"maintenance_starting":           {"awaiting_maintenance_handshake", "awaiting_maintenance_ssh", "failed", "maintenance_retained"},
 		"awaiting_maintenance_handshake": {"verifying", "downloading", "failed", "maintenance_retained"},
+		"awaiting_maintenance_ssh":       {"verifying", "downloading", "failed", "maintenance_retained"},
 		"verifying":                      {"installing", "failed", "maintenance_retained"},
-		"installing":                     {"restarting", "awaiting_main_handshake", "succeeded", "failed", "rolled_back", "maintenance_retained"},
-		"restarting":                     {"awaiting_main_handshake", "succeeded", "failed", "rolled_back", "maintenance_retained"},
+		"installing":                     {"restarting", "awaiting_main_handshake", "awaiting_main_ssh", "succeeded", "failed", "rolled_back", "maintenance_retained"},
+		"restarting":                     {"awaiting_main_handshake", "awaiting_main_ssh", "succeeded", "failed", "rolled_back", "maintenance_retained"},
 		"awaiting_main_handshake":        {"succeeded", "maintenance_retained", "failed", "rolled_back"},
+		"awaiting_main_ssh":              {"succeeded", "maintenance_retained", "failed", "rolled_back"},
 	}
 	for _, allowed := range transitions[current] {
 		if allowed == next {

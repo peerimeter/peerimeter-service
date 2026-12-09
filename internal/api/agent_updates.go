@@ -54,8 +54,11 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "agent update request is invalid")
 		return
 	}
-	if input.ProtectionMode != "" && input.ProtectionMode != agentupdate.ProtectionModeNone && input.ProtectionMode != agentupdate.ProtectionModeMaintenanceTunnel {
-		writeError(w, http.StatusBadRequest, "protection_mode must be none or maintenance_tunnel")
+	if input.ProtectionMode != "" &&
+		input.ProtectionMode != agentupdate.ProtectionModeNone &&
+		input.ProtectionMode != agentupdate.ProtectionModeMaintenanceTunnel &&
+		input.ProtectionMode != agentupdate.ProtectionModeMaintenanceSSH {
+		writeError(w, http.StatusBadRequest, "protection_mode must be none, maintenance_tunnel, or maintenance_ssh")
 		return
 	}
 	catalog := a.releaseCatalog.get(r.Context(), time.Now().UTC())
@@ -125,8 +128,8 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 			writeErrorCode(w, http.StatusConflict, code, msg)
 			return
 		}
-		if input.RetainMaintenanceOnSuccess && protectionMode != agentupdate.ProtectionModeMaintenanceTunnel {
-			writeErrorCode(w, http.StatusConflict, "maintenance_not_ready", "retain_maintenance_on_success requires maintenance_tunnel protection")
+		if input.RetainMaintenanceOnSuccess && protectionMode != agentupdate.ProtectionModeMaintenanceTunnel && protectionMode != agentupdate.ProtectionModeMaintenanceSSH {
+			writeErrorCode(w, http.StatusConflict, "maintenance_not_ready", "retain_maintenance_on_success requires maintenance_tunnel or maintenance_ssh protection")
 			return
 		}
 		jobs = append(jobs, agentupdate.Job{
@@ -343,10 +346,13 @@ func (a *API) resolveUpdateProtectionMode(r *http.Request, networkID, nodeID str
 	}
 	isDesktop := registration.OS == "linux" || registration.OS == "darwin" || registration.OS == "windows"
 	if !isDesktop {
-		if requested == agentupdate.ProtectionModeMaintenanceTunnel {
+		if requested == agentupdate.ProtectionModeMaintenanceTunnel || requested == agentupdate.ProtectionModeMaintenanceSSH {
 			return "", "", "maintenance_unsupported", "maintenance tunnel protection is only supported on desktop agents"
 		}
 		return agentupdate.ProtectionModeNone, "", "", ""
+	}
+	if requested == agentupdate.ProtectionModeMaintenanceSSH {
+		return agentupdate.ProtectionModeMaintenanceSSH, "", "", ""
 	}
 	bastionID, hasBastion := findMaintenanceBastion(nodes, nodeID)
 	var selfDoc maintNodeDoc
@@ -455,9 +461,9 @@ func validAgentUpdateReport(proof agentupdate.AgentProof) bool {
 		return false
 	}
 	switch proof.State {
-	case "maintenance_starting", "awaiting_maintenance_handshake",
+	case "maintenance_starting", "awaiting_maintenance_handshake", "awaiting_maintenance_ssh",
 		"downloading", "verifying", "installing", "restarting",
-		"awaiting_main_handshake", "maintenance_retained", "released",
+		"awaiting_main_handshake", "awaiting_main_ssh", "maintenance_retained", "released",
 		"succeeded", "failed", "rolled_back":
 		return true
 	default:
