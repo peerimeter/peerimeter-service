@@ -47,6 +47,7 @@ type maintenanceNodeConfigResponse struct {
 	TunnelAddress        string                  `json:"tunnel_address"`
 	ListenPort           int                     `json:"listen_port,omitempty"`
 	Bastion              bool                    `json:"bastion,omitempty"`
+	DesiredState         string                  `json:"desired_state,omitempty"`
 	Peers                []maintenancePeerConfig `json:"peers"`
 }
 
@@ -227,7 +228,49 @@ func (a *API) getMaintenanceConfig(w http.ResponseWriter, r *http.Request) {
 		TunnelAddress:        self.MaintenanceTunnelAddress,
 		ListenPort:           self.MaintenanceListenPort,
 		Bastion:              self.MaintenanceBastion,
+		DesiredState:         self.MaintenanceDesiredState,
 		Peers:                peers,
+	})
+}
+
+func (a *API) startNodeMaintenance(w http.ResponseWriter, r *http.Request) {
+	a.setNodeMaintenanceDesiredState(w, r, "running")
+}
+
+func (a *API) stopNodeMaintenance(w http.ResponseWriter, r *http.Request) {
+	a.setNodeMaintenanceDesiredState(w, r, "stopped")
+}
+
+func (a *API) setNodeMaintenanceDesiredState(w http.ResponseWriter, r *http.Request, desiredState string) {
+	networkID, nodeID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		writeError(w, http.StatusBadRequest, "networkID and nodeID are invalid")
+		return
+	}
+	store, ok := a.store.(MaintenanceDesiredStateStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "maintenance control is unavailable in this store")
+		return
+	}
+	err := store.PatchNodeMaintenanceDesiredState(r.Context(), networkID, nodeID, desiredState)
+	if errors.Is(err, configstore.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "node registration not found")
+		return
+	}
+	if errors.Is(err, noderegistration.ErrInvalidRegistration) {
+		writeErrorCode(w, http.StatusConflict, "maintenance_not_configured", "node has not registered a maintenance key")
+		return
+	}
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "set node maintenance desired state", "network_id", networkID, "node_id", nodeID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not update maintenance desired state")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":                   1,
+		"network_id":                networkID,
+		"node_id":                   nodeID,
+		"maintenance_desired_state": desiredState,
 	})
 }
 
@@ -238,6 +281,8 @@ type maintNodeDoc struct {
 	MaintenanceTunnelAddress string   `json:"maintenance_tunnel_address"`
 	MaintenanceListenPort    int      `json:"maintenance_listen_port"`
 	MaintenanceBastion       bool     `json:"maintenance_bastion"`
+	MaintenanceActive        bool     `json:"maintenance_active"`
+	MaintenanceDesiredState  string   `json:"maintenance_desired_state"`
 }
 
 func maintenancePeerEndpoint(publicEndpoint string, maintPort int) string {

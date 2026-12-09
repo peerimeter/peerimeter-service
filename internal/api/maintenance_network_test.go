@@ -314,4 +314,29 @@ func TestUpdateJobsMaintenanceProtectionAndRelease(t *testing.T) {
 	if err := json.Unmarshal(updatedNodes["worker"], &workerDoc); err != nil || !workerDoc.MaintenanceBastion {
 		t.Fatalf("expected worker maintenance_bastion=true, got %#v", workerDoc)
 	}
+
+	// Verify POST /maintenance/start and /maintenance/stop update desired_state.
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/networks/net-1/nodes/worker/maintenance/start", nil)
+	startReq.Header.Set("Authorization", "Bearer test-static-key")
+	startRes := httptest.NewRecorder()
+	router.ServeHTTP(startRes, startReq)
+	if startRes.Code != http.StatusOK {
+		t.Fatalf("start maintenance = %d %s", startRes.Code, startRes.Body)
+	}
+	cfgReq := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-1/nodes/worker/maintenance-config", nil)
+	cfgReq.Header.Set("Authorization", "Bearer test-static-key")
+	cfgRes := httptest.NewRecorder()
+	router.ServeHTTP(cfgRes, cfgReq)
+	var cfg maintenanceNodeConfigResponse
+	if err := json.Unmarshal(cfgRes.Body.Bytes(), &cfg); err != nil || cfg.DesiredState != "running" {
+		t.Fatalf("expected desired_state=running, got %#v", cfg)
+	}
+
+	stopReq := httptest.NewRequest(http.MethodPost, "/api/v1/networks/net-1/nodes/worker/maintenance/stop", nil)
+	stopReq.Header.Set("Authorization", "Bearer test-static-key")
+	stopRes := httptest.NewRecorder()
+	router.ServeHTTP(stopRes, stopReq)
+	if stopRes.Code != http.StatusOK {
+		t.Fatalf("stop maintenance = %d %s", stopRes.Code, stopRes.Body)
+	}
 }

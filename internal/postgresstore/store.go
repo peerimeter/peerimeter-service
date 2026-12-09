@@ -698,6 +698,31 @@ func (s *Store) PatchNodeMaintenanceBastion(ctx context.Context, networkID, node
 	})
 }
 
+func (s *Store) PatchNodeMaintenanceDesiredState(ctx context.Context, networkID, nodeID, desiredState string) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return configstore.ErrInvalidID
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND metadata IS NOT NULL", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var row registrationRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&row).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		updated, err := noderegistration.UpdateMaintenanceDesiredState(json.RawMessage(row.Document), desiredState)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, nodeID).Update("document", datatypes.JSON(updated)).Error
+	})
+}
+
 func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error {
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return configstore.ErrInvalidID

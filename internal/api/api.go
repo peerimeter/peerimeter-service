@@ -99,6 +99,10 @@ type MaintenanceBastionStore interface {
 	PatchNodeMaintenanceBastion(ctx context.Context, networkID, nodeID string, bastion bool) error
 }
 
+type MaintenanceDesiredStateStore interface {
+	PatchNodeMaintenanceDesiredState(ctx context.Context, networkID, nodeID, desiredState string) error
+}
+
 type AgentUpdateStore interface {
 	CreateAgentUpdateJobs(context.Context, []agentupdate.Job) error
 	ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error)
@@ -220,6 +224,8 @@ func NewWithAuth(options Options) http.Handler {
 		r.Delete("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.unregisterNode)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.putNode)
 		r.With(a.authenticateManagement).Patch("/api/v1/networks/{networkID}/nodes/{nodeID}", a.patchNode)
+		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/nodes/{nodeID}/maintenance/start", a.startNodeMaintenance)
+		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/nodes/{nodeID}/maintenance/stop", a.stopNodeMaintenance)
 		r.With(a.authenticateManagement).Delete("/api/v1/networks/{networkID}/nodes/{nodeID}", a.deleteNode)
 	})
 	r.Post("/api/v1/networks/{networkID}/cli/credentials/rotate", a.rotateCLICredential)
