@@ -195,6 +195,8 @@ func TestLoadStorageBackendSelection(t *testing.T) {
 
 func TestLoadLogLevel(t *testing.T) {
 	t.Setenv("PEERIMETER_API_KEY", "test-api-key")
+	t.Setenv("PEERIMETER_LOG_LEVEL", "")
+	t.Setenv("LOG_LEVEL", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)

@@ -205,7 +205,7 @@ func (a *API) getMaintenanceConfig(w http.ResponseWriter, r *http.Request) {
 		if err != nil || !addr.Is4() {
 			continue
 		}
-		endpoint := maintenancePeerEndpoint(doc.PublicEndpoint, doc.MaintenanceListenPort)
+		endpoint := resolveMaintenancePeerEndpoint(doc)
 		peers = append(peers, maintenancePeerConfig{
 			NodeID:              peerID,
 			PublicKey:           doc.MaintenancePublicKey,
@@ -277,15 +277,39 @@ func (a *API) setNodeMaintenanceDesiredState(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+type maintEndpointCandidate struct {
+	Endpoint          string `json:"endpoint"`
+	WireGuardEndpoint string `json:"wireguard_endpoint"`
+}
+
 type maintNodeDoc struct {
-	PublicEndpoint           string   `json:"public_endpoint"`
-	LocalAddresses           []string `json:"local_addresses"`
-	MaintenancePublicKey     string   `json:"maintenance_public_key"`
-	MaintenanceTunnelAddress string   `json:"maintenance_tunnel_address"`
-	MaintenanceListenPort    int      `json:"maintenance_listen_port"`
-	MaintenanceBastion       bool     `json:"maintenance_bastion"`
-	MaintenanceActive        bool     `json:"maintenance_active"`
-	MaintenanceDesiredState  string   `json:"maintenance_desired_state"`
+	PublicEndpoint           string                  `json:"public_endpoint"`
+	EndpointCandidate        *maintEndpointCandidate `json:"endpoint_candidate"`
+	LocalAddresses           []string                `json:"local_addresses"`
+	MaintenancePublicKey     string                  `json:"maintenance_public_key"`
+	MaintenanceEndpoint      string                  `json:"maintenance_endpoint"`
+	MaintenanceTunnelAddress string                  `json:"maintenance_tunnel_address"`
+	MaintenanceListenPort    int                     `json:"maintenance_listen_port"`
+	MaintenanceBastion       bool                    `json:"maintenance_bastion"`
+	MaintenanceActive        bool                    `json:"maintenance_active"`
+	MaintenanceDesiredState  string                  `json:"maintenance_desired_state"`
+}
+
+func resolveMaintenancePeerEndpoint(doc maintNodeDoc) string {
+	if doc.MaintenanceEndpoint != "" {
+		if ap, err := netip.ParseAddrPort(doc.MaintenanceEndpoint); err == nil && ap.Port() > 0 {
+			return ap.String()
+		}
+	}
+	if doc.EndpointCandidate != nil {
+		if ep := maintenancePeerEndpoint(doc.EndpointCandidate.WireGuardEndpoint, doc.MaintenanceListenPort); ep != "" {
+			return ep
+		}
+		if ep := maintenancePeerEndpoint(doc.EndpointCandidate.Endpoint, doc.MaintenanceListenPort); ep != "" {
+			return ep
+		}
+	}
+	return maintenancePeerEndpoint(doc.PublicEndpoint, doc.MaintenanceListenPort)
 }
 
 func maintenancePeerEndpoint(publicEndpoint string, maintPort int) string {

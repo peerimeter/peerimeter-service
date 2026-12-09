@@ -178,6 +178,17 @@ func registrationValidationIssue(registration nodeRegistration) validationIssue 
 	if !validPrimaryInterface(registration.PrimaryInterface) {
 		return validationIssue{code: "invalid_primary_interface", field: "primary_interface"}
 	}
+	if strings.ContainsRune(registration.InterfaceName, '\x00') {
+		return validationIssue{code: "invalid_interface_name", field: "interface_name"}
+	}
+	if strings.ContainsRune(registration.MaintenanceInterfaceName, '\x00') {
+		return validationIssue{code: "invalid_maintenance_interface_name", field: "maintenance_interface_name"}
+	}
+	if registration.MaintenanceEndpoint != "" {
+		if ap, err := netip.ParseAddrPort(registration.MaintenanceEndpoint); err != nil || ap.Port() == 0 {
+			return validationIssue{code: "invalid_maintenance_endpoint", field: "maintenance_endpoint"}
+		}
+	}
 	if !validLocalPrefixes(registration.LocalAddresses) {
 		return validationIssue{code: "invalid_local_addresses", field: "local_addresses"}
 	}
@@ -321,34 +332,35 @@ type nodeIPv6Status struct {
 }
 
 type nodeRegistration struct {
-	Version               int                                 `json:"version"`
-	AgentCLIVersion       string                              `json:"agent_cli_version,omitempty"`
-	CLIDeviceID           string                              `json:"cli_device_id,omitempty"`
-	AuthType              string                              `json:"auth_type,omitempty"`
-	PublicKey             string                              `json:"public_key"`
-	RevocationKey         string                              `json:"revocation_key,omitempty"`
-	ListenPort            int                                 `json:"listen_port"`
+	Version                  int                                 `json:"version"`
+	AgentCLIVersion          string                              `json:"agent_cli_version,omitempty"`
+	CLIDeviceID              string                              `json:"cli_device_id,omitempty"`
+	AuthType                 string                              `json:"auth_type,omitempty"`
+	PublicKey                string                              `json:"public_key"`
+	RevocationKey            string                              `json:"revocation_key,omitempty"`
+	ListenPort               int                                 `json:"listen_port"`
 	PrimaryInterface         string                              `json:"primary_interface"`
 	InterfaceName            string                              `json:"interface_name,omitempty"`
 	LocalAddresses           []string                            `json:"local_addresses"`
-	PublicEndpoint        string                              `json:"public_endpoint,omitempty"`
-	EndpointCandidate     *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
-	OS                    string                              `json:"os,omitempty"`
-	Arch                  string                              `json:"arch,omitempty"`
-	MTU                   int                                 `json:"mtu,omitempty"`
-	KeepAlive             *int                                `json:"keepalive,omitempty"`
-	IPv6                  *nodeIPv6Status                     `json:"ipv6,omitempty"`
-	HostsFileManaged      *bool                               `json:"hosts_file_managed,omitempty"`
-	AgentUpdateSupported  bool                                `json:"agent_update_supported"`
-	WireGuardEngine       string                              `json:"wireguard_engine,omitempty"`
-	WireGuardBackend      string                              `json:"wireguard_backend,omitempty"`
-	STUNSocket            string                              `json:"stun_socket,omitempty"`
-	TermuxAppVersion      string                              `json:"termux_app_version,omitempty"`
+	PublicEndpoint           string                              `json:"public_endpoint,omitempty"`
+	EndpointCandidate        *noderegistration.EndpointCandidate `json:"endpoint_candidate,omitempty"`
+	OS                       string                              `json:"os,omitempty"`
+	Arch                     string                              `json:"arch,omitempty"`
+	MTU                      int                                 `json:"mtu,omitempty"`
+	KeepAlive                *int                                `json:"keepalive,omitempty"`
+	IPv6                     *nodeIPv6Status                     `json:"ipv6,omitempty"`
+	HostsFileManaged         *bool                               `json:"hosts_file_managed,omitempty"`
+	AgentUpdateSupported     bool                                `json:"agent_update_supported"`
+	WireGuardEngine          string                              `json:"wireguard_engine,omitempty"`
+	WireGuardBackend         string                              `json:"wireguard_backend,omitempty"`
+	STUNSocket               string                              `json:"stun_socket,omitempty"`
+	TermuxAppVersion         string                              `json:"termux_app_version,omitempty"`
 	MaintenancePublicKey     string                              `json:"maintenance_public_key,omitempty"`
 	MaintenanceInterfaceName string                              `json:"maintenance_interface_name,omitempty"`
+	MaintenanceEndpoint      string                              `json:"maintenance_endpoint,omitempty"`
 	MaintenanceListenPort    int                                 `json:"maintenance_listen_port,omitempty"`
-	MaintenanceBastion    *bool                               `json:"maintenance_bastion,omitempty"`
-	MaintenanceActive     *bool                               `json:"maintenance_active,omitempty"`
+	MaintenanceBastion       *bool                               `json:"maintenance_bastion,omitempty"`
+	MaintenanceActive        *bool                               `json:"maintenance_active,omitempty"`
 }
 
 func networkToken(key, networkID string) string {
