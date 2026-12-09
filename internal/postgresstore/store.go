@@ -678,6 +678,12 @@ func (s *Store) PatchNodeMaintenanceBastion(ctx context.Context, networkID, node
 		return configstore.ErrInvalidID
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND metadata IS NOT NULL", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
 		var row registrationRow
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&row).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 			return configstore.ErrNotFound

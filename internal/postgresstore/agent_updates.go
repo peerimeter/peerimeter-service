@@ -254,13 +254,17 @@ func (s *Store) UpdateAgentUpdateJobWithHandshakes(ctx context.Context, networkI
 		}
 		if maintenanceHandshake != nil {
 			ts := maintenanceHandshake.UTC()
-			updates["maintenance_last_handshake_at"] = ts
-			current.MaintenanceLastHandshake = &ts
+			if current.MaintenanceLastHandshake == nil || ts.After(*current.MaintenanceLastHandshake) {
+				updates["maintenance_last_handshake_at"] = ts
+				current.MaintenanceLastHandshake = &ts
+			}
 		}
 		if mainHandshake != nil {
 			ts := mainHandshake.UTC()
-			updates["main_last_handshake_at"] = ts
-			current.MainLastHandshake = &ts
+			if current.MainLastHandshake == nil || ts.After(*current.MainLastHandshake) {
+				updates["main_last_handshake_at"] = ts
+				current.MainLastHandshake = &ts
+			}
 		}
 		if err := tx.Model(&agentUpdateJobRow{}).Where("id = ?", current.ID).Updates(updates).Error; err != nil {
 			return err

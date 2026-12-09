@@ -113,7 +113,9 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 	if withMaint, maintErr := a.assignMaintenanceAddressIfNeeded(ctx, networkID, nodeID, canonical); maintErr == nil {
 		canonical = withMaint
 	} else if !errors.Is(maintErr, configstore.ErrNotFound) {
-		a.logger.WarnContext(ctx, "assign maintenance address", "network_id", networkID, "node_id", nodeID, "error", maintErr)
+		a.logger.ErrorContext(ctx, "assign maintenance address", "network_id", networkID, "node_id", nodeID, "error", maintErr)
+		writeError(w, http.StatusServiceUnavailable, "could not assign maintenance tunnel address")
+		return
 	}
 	value, err := a.store.RegisterNode(ctx, networkID, nodeID, canonical)
 	if err != nil {
