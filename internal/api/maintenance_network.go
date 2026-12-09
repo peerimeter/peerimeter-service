@@ -266,6 +266,9 @@ func (a *API) setNodeMaintenanceDesiredState(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "could not update maintenance desired state")
 		return
 	}
+	if a.logger != nil {
+		a.logger.InfoContext(r.Context(), "maintenance desired state updated", "network_id", networkID, "node_id", nodeID, "desired_state", desiredState)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                   1,
 		"network_id":                networkID,

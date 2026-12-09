@@ -192,3 +192,23 @@ func TestLoadStorageBackendSelection(t *testing.T) {
 		t.Fatal("PostgreSQL backend without database URL accepted")
 	}
 }
+
+func TestLoadLogLevel(t *testing.T) {
+	t.Setenv("PEERIMETER_API_KEY", "test-api-key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LogLevel != "info" || cfg.SlogLevel().String() != "INFO" {
+		t.Fatalf("default log level = %q (%v)", cfg.LogLevel, cfg.SlogLevel())
+	}
+	t.Setenv("PEERIMETER_LOG_LEVEL", "DEBUG")
+	cfg, err = Load()
+	if err != nil || cfg.LogLevel != "debug" || cfg.SlogLevel().String() != "DEBUG" {
+		t.Fatalf("debug log level = %#v, %v", cfg, err)
+	}
+	t.Setenv("PEERIMETER_LOG_LEVEL", "trace")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid PEERIMETER_LOG_LEVEL accepted")
+	}
+}

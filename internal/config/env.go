@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 
@@ -64,6 +66,7 @@ type Config struct {
 	RequireHTTPS                bool   `env:"PEERIMETER_REQUIRE_HTTPS" envDefault:"true"`
 	CORSAllowedOrigins          string `env:"PEERIMETER_CORS_ALLOWED_ORIGINS"`
 	TrustedProxyCIDRs           string `env:"PEERIMETER_TRUSTED_PROXY_CIDRS"`
+	LogLevel                    string `env:"PEERIMETER_LOG_LEVEL"`
 	Port                        string `env:"PORT" envDefault:"8080"`
 }
 
@@ -143,6 +146,18 @@ func Load() (Config, error) {
 			return Config{}, errors.New("PEERIMETER_TRUSTED_PROXY_CIDRS must not use IPv4-mapped IPv6 prefixes")
 		}
 	}
+	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
+	if cfg.LogLevel == "" {
+		cfg.LogLevel = strings.ToLower(strings.TrimSpace(os.Getenv("LOG_LEVEL")))
+	}
+	if cfg.LogLevel == "" {
+		cfg.LogLevel = "info"
+	}
+	switch cfg.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return Config{}, errors.New("PEERIMETER_LOG_LEVEL must be debug, info, warn, or error")
+	}
 	return cfg, nil
 }
 
@@ -173,4 +188,18 @@ func (cfg Config) IsPasswordLoginEnabled() bool {
 		return cfg.PasswordLogin == "true"
 	}
 	return !cfg.GitHubSSOEnabled()
+}
+
+// SlogLevel returns the configured structured logging level.
+func (cfg Config) SlogLevel() slog.Level {
+	switch strings.ToLower(strings.TrimSpace(cfg.LogLevel)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
