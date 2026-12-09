@@ -38,7 +38,7 @@ func TestCreateNetworkProvisionsNonOverlappingMaintenanceNetwork(t *testing.T) {
 		t.Fatalf("list networks = %d %s", listRes.Code, listRes.Body)
 	}
 	var payload struct {
-		Version  int                       `json:"version"`
+		Version  int                           `json:"version"`
 		Networks map[string]networkMetadataDoc `json:"networks"`
 	}
 	if err := json.Unmarshal(listRes.Body.Bytes(), &payload); err != nil {
