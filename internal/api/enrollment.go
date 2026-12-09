@@ -346,6 +346,7 @@ type nodeRegistration struct {
 	MaintenancePublicKey  string                              `json:"maintenance_public_key,omitempty"`
 	MaintenanceListenPort int                                 `json:"maintenance_listen_port,omitempty"`
 	MaintenanceBastion    *bool                               `json:"maintenance_bastion,omitempty"`
+	MaintenanceActive     *bool                               `json:"maintenance_active,omitempty"`
 }
 
 func networkToken(key, networkID string) string {

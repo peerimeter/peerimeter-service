@@ -125,10 +125,14 @@ func (a *API) createAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 			writeErrorCode(w, http.StatusConflict, code, msg)
 			return
 		}
+		if input.RetainMaintenanceOnSuccess && protectionMode != agentupdate.ProtectionModeMaintenanceTunnel {
+			writeErrorCode(w, http.StatusConflict, "maintenance_not_ready", "retain_maintenance_on_success requires maintenance_tunnel protection")
+			return
+		}
 		jobs = append(jobs, agentupdate.Job{
 			ID: id, Version: agentupdate.APIVersion, NetworkID: networkID, NodeID: nodeID,
 			ReleaseTag: target, OS: registration.OS, Arch: registration.Arch, ArtifactSHA: asset.SHA256,
-			State: "queued", ProtectionMode: protectionMode, BastionNodeID: bastionNodeID,
+			State: "queued", ProtectionMode: protectionMode, RetainMaintenanceOnSuccess: input.RetainMaintenanceOnSuccess, BastionNodeID: bastionNodeID,
 			RequestedBy: actor, QueuedAt: now, ExpiresAt: now.Add(updateJobLifetime), UpdatedAt: now,
 			Attempt: 1,
 		})

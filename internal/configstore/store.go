@@ -44,6 +44,7 @@ const (
 	operationRegisterNode
 	operationPatchNode
 	operationPatchNodeBastion
+	operationPatchNodeDesiredMaint
 	operationDeleteNode
 	operationDeleteNodeIfRevocationKey
 )
@@ -69,6 +70,7 @@ type write struct {
 	mtu                   *int
 	keepAlive             *int
 	bastion               bool
+	desiredMaint          string
 	expectedRevocationKey string
 	response              chan json.RawMessage
 	result                chan error
@@ -360,6 +362,13 @@ func (s *Store) PatchNodeMaintenanceBastion(ctx context.Context, networkID, node
 	return s.submit(ctx, write{kind: operationPatchNodeBastion, networkID: networkID, nodeID: nodeID, bastion: bastion, result: make(chan error, 1)})
 }
 
+func (s *Store) PatchNodeMaintenanceDesiredState(ctx context.Context, networkID, nodeID, desiredState string) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return ErrInvalidID
+	}
+	return s.submit(ctx, write{kind: operationPatchNodeDesiredMaint, networkID: networkID, nodeID: nodeID, desiredMaint: desiredState, result: make(chan error, 1)})
+}
+
 func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error {
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return ErrInvalidID
@@ -469,6 +478,15 @@ func (s *Store) apply(op write) error {
 			return err
 		}
 		n.Registrations[op.nodeID] = updated
+	case operationPatchNodeDesiredMaint:
+		if len(n.Metadata) == 0 || len(n.Registrations[op.nodeID]) == 0 {
+			return ErrNotFound
+		}
+		updated, err := noderegistration.UpdateMaintenanceDesiredState(n.Registrations[op.nodeID], op.desiredMaint)
+		if err != nil {
+			return err
+		}
+		n.Registrations[op.nodeID] = updated
 	case operationNode:
 		if n.Nodes == nil {
 			n.Nodes = make(map[string]json.RawMessage)
@@ -561,7 +579,7 @@ func (s *Store) persistOperation(op write, next fileState, current network) erro
 		} else if op.mtu != nil || op.keepAlive != nil {
 			committed, err = s.persistNode(op.networkID, op.nodeID, current.Nodes[op.nodeID])
 		}
-	case operationPatchNodeBastion:
+	case operationPatchNodeBastion, operationPatchNodeDesiredMaint:
 		committed, err = s.persistRegistration(op.networkID, op.nodeID, current.Registrations[op.nodeID])
 	case operationDeleteNode, operationDeleteNodeIfRevocationKey:
 		committed, err = s.deleteNodeFiles(op.networkID, op.nodeID, next)

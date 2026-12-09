@@ -93,6 +93,9 @@ func Document(nodeID string, value, metadata json.RawMessage, registrations map[
 		if _, hasBastion := current["maintenance_bastion"]; !hasBastion && len(old["maintenance_bastion"]) > 0 {
 			current["maintenance_bastion"] = append(json.RawMessage(nil), old["maintenance_bastion"]...)
 		}
+		if _, hasDesired := current["maintenance_desired_state"]; !hasDesired && len(old["maintenance_desired_state"]) > 0 {
+			current["maintenance_desired_state"] = append(json.RawMessage(nil), old["maintenance_desired_state"]...)
+		}
 		if !hasNonEmptyString(current["maintenance_tunnel_address"]) && hasNonEmptyString(old["maintenance_tunnel_address"]) &&
 			hasNonEmptyString(current["maintenance_public_key"]) && samePublicKey(old["maintenance_public_key"], current["maintenance_public_key"]) {
 			current["maintenance_tunnel_address"] = append(json.RawMessage(nil), old["maintenance_tunnel_address"]...)
@@ -214,6 +217,23 @@ func UpdateMaintenanceBastion(doc json.RawMessage, bastion bool) (json.RawMessag
 		return nil, err
 	}
 	current["maintenance_bastion"] = encoded
+	return json.Marshal(current)
+}
+
+// UpdateMaintenanceDesiredState sets maintenance_desired_state ("running" or "stopped") on a registration document.
+func UpdateMaintenanceDesiredState(doc json.RawMessage, desiredState string) (json.RawMessage, error) {
+	var current map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &current); err != nil || current == nil {
+		return nil, ErrInvalidRegistration
+	}
+	if !hasNonEmptyString(current["maintenance_public_key"]) || !hasNonEmptyString(current["maintenance_tunnel_address"]) {
+		return nil, ErrInvalidRegistration
+	}
+	encoded, err := json.Marshal(desiredState)
+	if err != nil {
+		return nil, err
+	}
+	current["maintenance_desired_state"] = encoded
 	return json.Marshal(current)
 }
 

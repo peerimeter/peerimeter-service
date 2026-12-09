@@ -13,26 +13,27 @@ import (
 )
 
 type agentUpdateJobRow struct {
-	ID                       string `gorm:"primaryKey"`
-	NetworkID                string
-	NodeID                   string
-	ReleaseTag               string
-	OS                       string
-	Arch                     string
-	ArtifactSHA              string `gorm:"column:artifact_sha256"`
-	State                    string
-	ProtectionMode           string
-	BastionNodeID            *string
-	RequestedBy              string
-	QueuedAt                 time.Time
-	ExpiresAt                time.Time
-	ClaimedAt                *time.Time
-	UpdatedAt                time.Time
-	MaintenanceLastHandshake *time.Time `gorm:"column:maintenance_last_handshake_at"`
-	MainLastHandshake        *time.Time `gorm:"column:main_last_handshake_at"`
-	Error                    *string
-	ResultVersion            *string
-	Attempt                  int
+	ID                         string `gorm:"primaryKey"`
+	NetworkID                  string
+	NodeID                     string
+	ReleaseTag                 string
+	OS                         string
+	Arch                       string
+	ArtifactSHA                string `gorm:"column:artifact_sha256"`
+	State                      string
+	ProtectionMode             string
+	RetainMaintenanceOnSuccess bool
+	BastionNodeID              *string
+	RequestedBy                string
+	QueuedAt                   time.Time
+	ExpiresAt                  time.Time
+	ClaimedAt                  *time.Time
+	UpdatedAt                  time.Time
+	MaintenanceLastHandshake   *time.Time `gorm:"column:maintenance_last_handshake_at"`
+	MainLastHandshake          *time.Time `gorm:"column:main_last_handshake_at"`
+	Error                      *string
+	ResultVersion              *string
+	Attempt                    int
 }
 
 func (agentUpdateJobRow) TableName() string { return "agent_update_jobs" }
@@ -79,7 +80,7 @@ func (s *Store) CreateAgentUpdateJobs(ctx context.Context, jobs []agentupdate.Jo
 			row := agentUpdateJobRow{
 				ID: job.ID, NetworkID: job.NetworkID, NodeID: job.NodeID, ReleaseTag: job.ReleaseTag,
 				OS: job.OS, Arch: job.Arch, ArtifactSHA: job.ArtifactSHA, State: job.State,
-				ProtectionMode: protectionMode, BastionNodeID: bastionNodeID,
+				ProtectionMode: protectionMode, RetainMaintenanceOnSuccess: job.RetainMaintenanceOnSuccess, BastionNodeID: bastionNodeID,
 				RequestedBy: job.RequestedBy, QueuedAt: job.QueuedAt, ExpiresAt: job.ExpiresAt,
 				UpdatedAt: job.UpdatedAt, Attempt: 1,
 			}
@@ -413,7 +414,7 @@ func (row agentUpdateJobRow) job() agentupdate.Job {
 	job := agentupdate.Job{
 		ID: row.ID, Version: agentupdate.APIVersion, NetworkID: row.NetworkID, NodeID: row.NodeID,
 		ReleaseTag: row.ReleaseTag, OS: row.OS, Arch: row.Arch, ArtifactSHA: row.ArtifactSHA,
-		State: row.State, ProtectionMode: row.ProtectionMode, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
+		State: row.State, ProtectionMode: row.ProtectionMode, RetainMaintenanceOnSuccess: row.RetainMaintenanceOnSuccess, RequestedBy: row.RequestedBy, QueuedAt: row.QueuedAt,
 		ExpiresAt: row.ExpiresAt, ClaimedAt: row.ClaimedAt, UpdatedAt: row.UpdatedAt,
 		MaintenanceLastHandshake: row.MaintenanceLastHandshake, MainLastHandshake: row.MainLastHandshake,
 		Attempt: row.Attempt,
