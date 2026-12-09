@@ -75,9 +75,10 @@ func (a *API) putNode(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchNodeRequest struct {
-	TunnelAddress *string `json:"tunnel_address,omitempty"`
-	MTU           *int    `json:"mtu,omitempty"`
-	KeepAlive     *int    `json:"keepalive,omitempty"`
+	TunnelAddress      *string `json:"tunnel_address,omitempty"`
+	MTU                *int    `json:"mtu,omitempty"`
+	KeepAlive          *int    `json:"keepalive,omitempty"`
+	MaintenanceBastion *bool   `json:"maintenance_bastion,omitempty"`
 }
 
 func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +92,7 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid node settings payload")
 		return
 	}
-	if req.TunnelAddress == nil && req.MTU == nil && req.KeepAlive == nil {
+	if req.TunnelAddress == nil && req.MTU == nil && req.KeepAlive == nil && req.MaintenanceBastion == nil {
 		writeError(w, http.StatusBadRequest, "at least one setting must be provided")
 		return
 	}
@@ -112,19 +113,37 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 		}
 		parsedAddress = &addr
 	}
-	if err := a.store.PatchNode(r.Context(), networkID, nodeID, parsedAddress, req.MTU, req.KeepAlive); err != nil {
-		switch {
-		case errors.Is(err, configstore.ErrNotFound):
-			writeError(w, http.StatusNotFound, "node registration not found")
-		case errors.Is(err, configstore.ErrInvalidTunnelAddress):
-			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, configstore.ErrAddressConflict):
-			writeError(w, http.StatusConflict, err.Error())
-		default:
-			a.logger.Error("patch node", "error", err)
-			writeError(w, http.StatusInternalServerError, "could not update node settings")
+	if req.TunnelAddress != nil || req.MTU != nil || req.KeepAlive != nil {
+		if err := a.store.PatchNode(r.Context(), networkID, nodeID, parsedAddress, req.MTU, req.KeepAlive); err != nil {
+			switch {
+			case errors.Is(err, configstore.ErrNotFound):
+				writeError(w, http.StatusNotFound, "node registration not found")
+			case errors.Is(err, configstore.ErrInvalidTunnelAddress):
+				writeError(w, http.StatusBadRequest, err.Error())
+			case errors.Is(err, configstore.ErrAddressConflict):
+				writeError(w, http.StatusConflict, err.Error())
+			default:
+				a.logger.Error("patch node", "error", err)
+				writeError(w, http.StatusInternalServerError, "could not update node settings")
+			}
+			return
 		}
-		return
+	}
+	if req.MaintenanceBastion != nil {
+		bastionStore, ok := a.store.(MaintenanceBastionStore)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "maintenance bastion configuration is unavailable in this store")
+			return
+		}
+		if err := bastionStore.PatchNodeMaintenanceBastion(r.Context(), networkID, nodeID, *req.MaintenanceBastion); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "node registration not found")
+				return
+			}
+			a.logger.Error("patch node maintenance bastion", "error", err)
+			writeError(w, http.StatusInternalServerError, "could not update maintenance bastion setting")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, req)
 }

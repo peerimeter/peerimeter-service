@@ -95,6 +95,10 @@ type CLIPeerEligibilityStore interface {
 	ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error)
 }
 
+type MaintenanceBastionStore interface {
+	PatchNodeMaintenanceBastion(ctx context.Context, networkID, nodeID string, bastion bool) error
+}
+
 type AgentUpdateStore interface {
 	CreateAgentUpdateJobs(context.Context, []agentupdate.Job) error
 	ListAgentUpdateJobs(context.Context, string, int) ([]agentupdate.Job, error)
@@ -103,6 +107,11 @@ type AgentUpdateStore interface {
 	UpdateAgentUpdateJob(context.Context, string, string, string, int, string, string, string, time.Time) (agentupdate.Job, error)
 	RetryAgentUpdateJob(context.Context, string, string, string, time.Time, time.Time) (agentupdate.Job, error)
 	ConsumeAgentUpdateProofNonce(context.Context, string, string, string, time.Time) (bool, error)
+}
+
+type AgentUpdateMaintenanceStore interface {
+	UpdateAgentUpdateJobWithHandshakes(context.Context, string, string, string, int, string, string, string, *time.Time, *time.Time, time.Time) (agentupdate.Job, error)
+	ReleaseAgentUpdateMaintenance(context.Context, string, string, string, time.Time) (agentupdate.Job, error)
 }
 
 type AuthOptions struct {
@@ -184,6 +193,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/agent-updates", a.createAgentUpdateJobs)
 		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/agent-updates", a.listAgentUpdateJobs)
 		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/agent-updates/{jobID}/retry", a.retryAgentUpdateJob)
+		r.With(a.authenticateManagement).Post("/api/v1/networks/{networkID}/agent-updates/{jobID}/release-maintenance", a.releaseAgentUpdateMaintenance)
 		r.With(a.authenticateManagement).Get("/api/v1/join-bundle", a.joinBundle)
 		r.Get("/api/v1/networks", a.listNetworks)
 		r.Post("/api/v1/networks", a.createNetwork)
@@ -193,6 +203,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.With(a.authenticateManagement).Put("/api/v1/networks/{networkID}/config", a.putNetwork)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.getNode)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/peers", a.listPeers)
+		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/maintenance-config", a.getMaintenanceConfig)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/endpoint-recovery", a.endpointRecovery)
 		r.Put("/api/v1/networks/{networkID}/nodes/{nodeID}/peer-health", a.putPeerHealth)
 		r.With(a.authenticateManagement).Get("/api/v1/networks/{networkID}/peer-health", a.listPeerHealth)

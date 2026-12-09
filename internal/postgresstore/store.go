@@ -673,6 +673,25 @@ func (s *Store) PatchNode(ctx context.Context, networkID, nodeID string, address
 	})
 }
 
+func (s *Store) PatchNodeMaintenanceBastion(ctx context.Context, networkID, nodeID string, bastion bool) error {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return configstore.ErrInvalidID
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row registrationRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network_id = ? AND node_id = ?", networkID, nodeID).First(&row).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		updated, err := noderegistration.UpdateMaintenanceBastion(json.RawMessage(row.Document), bastion)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, nodeID).Update("document", datatypes.JSON(updated)).Error
+	})
+}
+
 func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error {
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return configstore.ErrInvalidID
