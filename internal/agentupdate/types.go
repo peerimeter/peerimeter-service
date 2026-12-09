@@ -11,6 +11,7 @@ const APIVersion = 1
 const (
 	ProtectionModeNone              = "none"
 	ProtectionModeMaintenanceTunnel = "maintenance_tunnel"
+	ProtectionModeMaintenanceSSH    = "maintenance_ssh"
 )
 
 var (
