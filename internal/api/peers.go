@@ -36,7 +36,13 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		return
 	}
 	if len(nodes) == 0 && excludedNodeID == "" {
-		if projected, ok, projErr := a.projectMaintenancePeers(r.Context(), networkID); projErr == nil && ok {
+		projected, ok, projErr := a.projectMaintenancePeers(r.Context(), networkID)
+		if projErr != nil {
+			a.logger.ErrorContext(r.Context(), "project maintenance peers", "network_id", networkID, "error", projErr)
+			writeError(w, http.StatusInternalServerError, "could not list peers")
+			return
+		}
+		if ok {
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, struct {
 				Version int                        `json:"version"`
