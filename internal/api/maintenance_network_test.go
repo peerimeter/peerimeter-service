@@ -44,9 +44,9 @@ func TestCreateNetworkProvisionsNonOverlappingMaintenanceNetwork(t *testing.T) {
 	if err := json.Unmarshal(listRes.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	maint, ok := payload.Networks["net-occupied-maint"]
+	maint, ok := payload.Networks["net-occupied-support"]
 	if !ok {
-		t.Fatalf("expected companion maintenance network net-occupied-maint, got %#v", payload.Networks)
+		t.Fatalf("expected companion maintenance network net-occupied-support, got %#v", payload.Networks)
 	}
 	if maint.Kind != "maintenance" || maint.ParentNetworkID != "net-occupied" || maint.CIDR != "10.250.1.0/24" {
 		t.Fatalf("maint metadata = %#v", maint)
@@ -108,7 +108,7 @@ func TestMaintenanceRegistrationAndConfigEndpoint(t *testing.T) {
 	if err := json.Unmarshal(cfgRes.Body.Bytes(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaintenanceNetworkID != "mesh-1-maint" || cfg.TunnelAddress == "" || len(cfg.Peers) != 1 {
+	if cfg.MaintenanceNetworkID != "mesh-1-support" || cfg.TunnelAddress == "" || len(cfg.Peers) != 1 {
 		t.Fatalf("maintenance config = %#v", cfg)
 	}
 	peer := cfg.Peers[0]
