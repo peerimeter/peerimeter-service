@@ -75,18 +75,49 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Install GitHub Actions lock verifier
         run: gh extension install github/gh-actions-lock
       - name: Verify locked action dependencies
         run: gh actions-lock --verify
       - name: Validate Conventional Commit messages
+        if: github.event_name != 'push'
         uses: commit-check/commit-check-action@v2.27.0
         with:
           message: true
           branch: false
           config-source: base
+      - name: Validate every commit in the push range
+        if: github.event_name == 'push'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          if [[ "$PUSH_AFTER" =~ ^0+$ ]]; then
+            echo "This push deleted a ref; there is no commit to validate."
+            exit 0
+          fi
+
+          python3 -m venv "$RUNNER_TEMP/commit-check"
+          "$RUNNER_TEMP/commit-check/bin/python" -m pip install --disable-pip-version-check --quiet "commit-check==2.26.2"
+
+          if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            commits="$(git rev-list --max-count=1 "$PUSH_AFTER")"
+          else
+            commits="$(git rev-list --reverse "$PUSH_BEFORE..$PUSH_AFTER")"
+          fi
+
+          if [[ -z "$commits" ]]; then
+            echo "No new commits in this push range."
+            exit 0
+          fi
+
+          while IFS= read -r commit; do
+            echo "::group::Checking commit $commit"
+            "$RUNNER_TEMP/commit-check/bin/commit-check" --message --rev "$commit"
+            echo "::endgroup::"
+          done <<< "$commits"
 
   check:
     name: check
