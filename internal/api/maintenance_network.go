@@ -52,7 +52,7 @@ type maintenanceNodeConfigResponse struct {
 }
 
 func maintenanceNetworkID(parentID string) string {
-	const suffix = "-maint"
+	const suffix = "-support"
 	if len(parentID)+len(suffix) <= 128 {
 		return parentID + suffix
 	}
@@ -108,7 +108,7 @@ func (a *API) ensureMaintenanceNetwork(ctx context.Context, parentNetworkID stri
 	maintMeta := networkMetadataDoc{
 		Version:         1,
 		ID:              maintID,
-		Name:            strings.TrimSpace(parentMeta.Name) + " (maintenance)",
+		Name:            strings.TrimSpace(parentMeta.Name) + "-support",
 		CIDR:            prefix.String(),
 		Kind:            "maintenance",
 		ParentNetworkID: parentNetworkID,
