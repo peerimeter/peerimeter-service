@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -32,6 +34,16 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		a.logger.ErrorContext(r.Context(), "list peers", "error", err)
 		writeError(w, http.StatusInternalServerError, "could not list peers")
 		return
+	}
+	if len(nodes) == 0 && excludedNodeID == "" {
+		if projected, ok, projErr := a.projectMaintenancePeers(r.Context(), networkID); projErr == nil && ok {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, struct {
+				Version int                        `json:"version"`
+				Peers   map[string]json.RawMessage `json:"peers"`
+			}{Version: 1, Peers: projected})
+			return
+		}
 	}
 	names, err := a.store.ListNodeNames(r.Context(), networkID)
 	if err != nil {
@@ -101,6 +113,86 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 		Version int                        `json:"version"`
 		Peers   map[string]json.RawMessage `json:"peers"`
 	}{Version: 1, Peers: peers})
+}
+
+func (a *API) projectMaintenancePeers(ctx context.Context, networkID string) (map[string]json.RawMessage, bool, error) {
+	rawMeta, err := a.store.GetNetworkMetadata(ctx, networkID)
+	if err != nil {
+		return nil, false, err
+	}
+	var meta networkMetadataDoc
+	if json.Unmarshal(rawMeta, &meta) != nil || meta.Kind != "maintenance" || meta.ParentNetworkID == "" {
+		return nil, false, nil
+	}
+	parentNodes, err := a.store.ListRegisteredNodes(ctx, meta.ParentNetworkID)
+	if err != nil {
+		return nil, false, err
+	}
+	parentNames, _ := a.store.ListNodeNames(ctx, meta.ParentNetworkID)
+	projected := make(map[string]json.RawMessage, len(parentNodes))
+	for id, raw := range parentNodes {
+		var doc maintNodeDoc
+		if json.Unmarshal(raw, &doc) != nil || strings.TrimSpace(doc.MaintenancePublicKey) == "" || strings.TrimSpace(doc.MaintenanceTunnelAddress) == "" {
+			continue
+		}
+		var extras struct {
+			OS                       string   `json:"os,omitempty"`
+			Arch                     string   `json:"arch,omitempty"`
+			AgentCLIVersion          string   `json:"agent_cli_version,omitempty"`
+			PrimaryInterface         string   `json:"primary_interface,omitempty"`
+			MaintenanceInterfaceName string   `json:"maintenance_interface_name,omitempty"`
+			LastActive               string   `json:"last_active,omitempty"`
+			LocalAddresses           []string `json:"local_addresses,omitempty"`
+		}
+		_ = json.Unmarshal(raw, &extras)
+		ifaceName := extras.MaintenanceInterfaceName
+		if ifaceName == "" {
+			ifaceName = "pm-support"
+		}
+		entry := map[string]any{
+			"version":                    1,
+			"node_id":                    id,
+			"public_key":                 doc.MaintenancePublicKey,
+			"tunnel_address":             doc.MaintenanceTunnelAddress,
+			"listen_port":                doc.MaintenanceListenPort,
+			"public_endpoint":            resolveMaintenancePeerEndpoint(doc),
+			"interface_name":             ifaceName,
+			"maintenance_public_key":     doc.MaintenancePublicKey,
+			"maintenance_tunnel_address": doc.MaintenanceTunnelAddress,
+			"maintenance_interface_name": ifaceName,
+			"maintenance_active":         doc.MaintenanceActive,
+			"maintenance_desired_state":  doc.MaintenanceDesiredState,
+			"maintenance_bastion":        doc.MaintenanceBastion,
+			"managed":                    false,
+			"agent_update_supported":     false,
+		}
+		if name := strings.TrimSpace(parentNames[id]); name != "" {
+			entry["name"] = name
+		}
+		if extras.OS != "" {
+			entry["os"] = extras.OS
+		}
+		if extras.Arch != "" {
+			entry["arch"] = extras.Arch
+		}
+		if extras.AgentCLIVersion != "" {
+			entry["agent_cli_version"] = extras.AgentCLIVersion
+		}
+		if extras.PrimaryInterface != "" {
+			entry["primary_interface"] = extras.PrimaryInterface
+		}
+		if extras.LastActive != "" {
+			entry["last_active"] = extras.LastActive
+		}
+		if len(extras.LocalAddresses) > 0 {
+			entry["local_addresses"] = extras.LocalAddresses
+		}
+		encoded, mErr := json.Marshal(entry)
+		if mErr == nil {
+			projected[id] = encoded
+		}
+	}
+	return projected, true, nil
 }
 
 func withManagedEligibility(raw json.RawMessage, managed bool) json.RawMessage {
