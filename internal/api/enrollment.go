@@ -376,13 +376,18 @@ func (a *API) joinBundle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "network_id query parameter is required and must be valid")
 		return
 	}
-	if _, err := a.store.GetNetworkMetadata(r.Context(), networkID); err != nil {
+	metadata, err := a.store.GetNetworkMetadata(r.Context(), networkID)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "network not found")
 		} else {
 			a.logger.Error("check join bundle network", "error", err)
 			writeError(w, http.StatusInternalServerError, "could not create join bundle")
 		}
+		return
+	}
+	if isMaintenanceNetwork(metadata) {
+		writeErrorCode(w, http.StatusConflict, "maintenance_network_not_joinable", "maintenance networks cannot be joined as regular mesh networks; use the parent mesh network's maintenance setup")
 		return
 	}
 	u, err := url.Parse(a.publicURL)
