@@ -33,6 +33,13 @@ func (a *API) listNetworks(w http.ResponseWriter, r *http.Request) {
 	}{Version: 1, Networks: networks})
 }
 
+func isMaintenanceNetwork(raw json.RawMessage) bool {
+	var network struct {
+		Kind string `json:"kind"`
+	}
+	return json.Unmarshal(raw, &network) == nil && network.Kind == "maintenance"
+}
+
 func (a *API) getNetworkMetadata(w http.ResponseWriter, r *http.Request) {
 	networkID := chi.URLParam(r, "networkID")
 	if !networking.ValidID(networkID) {

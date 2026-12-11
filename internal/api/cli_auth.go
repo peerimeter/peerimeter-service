@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -131,13 +132,22 @@ func (a *API) getCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 	items := make([]map[string]string, 0, len(networks))
 	for id, raw := range networks {
 		var network struct {
+			Kind string `json:"kind"`
 			Name string `json:"name"`
 			CIDR string `json:"cidr"`
 		}
-		if json.Unmarshal(raw, &network) == nil {
+		if json.Unmarshal(raw, &network) == nil && network.Kind != "maintenance" {
 			items = append(items, map[string]string{"id": id, "name": network.Name, "cidr": network.CIDR})
 		}
 	}
+	sort.Slice(items, func(i, j int) bool {
+		leftName := strings.ToLower(items[i]["name"])
+		rightName := strings.ToLower(items[j]["name"])
+		if leftName == rightName {
+			return items[i]["id"] < items[j]["id"]
+		}
+		return leftName < rightName
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"request_id": request.ID, "status": request.Status, "device_name": request.DeviceName, "networks": items})
 }
 
@@ -165,7 +175,7 @@ func (a *API) approveCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	seen := make(map[string]bool, len(input.NetworkIDs))
 	for _, id := range input.NetworkIDs {
-		if !networking.ValidID(id) || seen[id] || available[id] == nil {
+		if !networking.ValidID(id) || seen[id] || available[id] == nil || isMaintenanceNetwork(available[id]) {
 			writeValidationError(w, http.StatusBadRequest, "CLI credential approval is invalid", validationIssue{code: "invalid_network_selection", field: "network_ids"})
 			return
 		}
