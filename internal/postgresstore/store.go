@@ -511,10 +511,13 @@ func (s *Store) AgentPeerListETag(ctx context.Context, networkID, nodeID string)
 	}
 	var row struct {
 		Version        int64
+		HealthVersion  int64
 		HealthDocument []byte
 	}
 	result := s.db.WithContext(ctx).Raw(`
-		SELECT network.peer_list_version AS version, health.document AS health_document
+		SELECT network.peer_list_version AS version,
+		       COALESCE(health.peer_list_version, 0) AS health_version,
+		       health.document AS health_document
 		FROM networks AS network
 		LEFT JOIN peer_health_reports AS health ON health.network_id = network.id AND health.node_id = ?
 		WHERE network.id = ?`, nodeID, networkID).Scan(&row)
@@ -530,10 +533,11 @@ func (s *Store) AgentPeerListETag(ctx context.Context, networkID, nodeID string)
 		if err != nil {
 			healthRevision = "invalid"
 		} else {
-			healthRevision, err = s.agentPeerHealthListRevision(ctx, networkID, nodeID, time.Now().UTC(), report)
+			registrations, err := s.agentPeerHealthRegistrations(ctx, s.db, networkID, agentPeerHealthNodeIDs(report))
 			if err != nil {
 				return "", err
 			}
+			healthRevision = strconv.FormatInt(row.HealthVersion, 10) + ":" + agentPeerHealthListRevision(time.Now().UTC(), nodeID, report, registrations)
 		}
 	}
 	return strconv.FormatInt(row.Version, 10) + ":" + healthRevision, nil
@@ -547,45 +551,54 @@ func agentPeerListHealthReport(document []byte) (peerhealth.Received, error) {
 	return report, nil
 }
 
-func (s *Store) agentPeerHealthListRevision(ctx context.Context, networkID, nodeID string, now time.Time, report peerhealth.Received) (string, error) {
-	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
-		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) || report.NodeID != nodeID {
-		return "inactive", nil
-	}
-	nodeIDs := []string{nodeID}
-	seenNodeIDs := map[string]bool{nodeID: true}
-	for _, path := range report.Paths {
-		if !seenNodeIDs[path.PeerID] {
-			nodeIDs = append(nodeIDs, path.PeerID)
-			seenNodeIDs[path.PeerID] = true
+func agentPeerHealthNodeIDs(reports ...peerhealth.Received) []string {
+	var nodeIDs []string
+	seenNodeIDs := make(map[string]bool)
+	for _, report := range reports {
+		if !seenNodeIDs[report.NodeID] {
+			nodeIDs = append(nodeIDs, report.NodeID)
+			seenNodeIDs[report.NodeID] = true
 		}
+		for _, path := range report.Paths {
+			if !seenNodeIDs[path.PeerID] {
+				nodeIDs = append(nodeIDs, path.PeerID)
+				seenNodeIDs[path.PeerID] = true
+			}
+		}
+	}
+	return nodeIDs
+}
+
+func (s *Store) agentPeerHealthRegistrations(ctx context.Context, db *gorm.DB, networkID string, nodeIDs []string) (map[string]peerhealth.Registration, error) {
+	registrations := make(map[string]peerhealth.Registration, len(nodeIDs))
+	if len(nodeIDs) == 0 {
+		return registrations, nil
 	}
 	var rows []struct {
 		NodeID   string
 		Document []byte
 	}
-	if err := s.db.WithContext(ctx).Raw(`
+	if err := db.WithContext(ctx).Raw(`
 		SELECT node_id, jsonb_build_object(
 			'public_key', document->'public_key',
 			'registered_at', document->'registered_at'
 		) AS document
 		FROM registrations
 		WHERE network_id = ? AND node_id IN ?`, networkID, nodeIDs).Scan(&rows).Error; err != nil {
-		return "", err
+		return nil, err
 	}
-	registrations := make(map[string]peerhealth.Registration, len(rows))
 	for _, row := range rows {
 		var registration peerhealth.Registration
 		if err := json.Unmarshal(row.Document, &registration); err == nil && registration.PublicKey != "" {
 			registrations[row.NodeID] = registration
 		}
 	}
-	return agentPeerHealthListRevision(now, report, registrations), nil
+	return registrations, nil
 }
 
-func agentPeerHealthListRevision(now time.Time, report peerhealth.Received, registrations map[string]peerhealth.Registration) string {
+func agentPeerHealthListRevision(now time.Time, nodeID string, report peerhealth.Received, registrations map[string]peerhealth.Registration) string {
 	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
-		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) {
+		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) || report.NodeID != nodeID {
 		return "inactive"
 	}
 	reporter, ok := registrations[report.NodeID]

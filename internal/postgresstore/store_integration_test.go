@@ -182,6 +182,16 @@ func TestPostgresAgentPeerListRevisionTracksPeerData(t *testing.T) {
 	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: "node-a", PublicKey: "test-key", Document: encoded}).Error; err != nil {
 		t.Fatal(err)
 	}
+	peerDocument, err := json.Marshal(map[string]any{
+		"version": 1, "node_id": "peer-b", "public_key": "peer-key", "registered_at": now.Add(-time.Hour).Format(time.RFC3339Nano),
+		"tunnel_address": "10.251.0.3", "listen_port": 51820,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: "peer-b", PublicKey: "peer-key", Document: peerDocument}).Error; err != nil {
+		t.Fatal(err)
+	}
 	initial, err := store.AgentPeerListETag(ctx, networkID, "node-a")
 	if err != nil {
 		t.Fatal(err)
@@ -213,14 +223,41 @@ func TestPostgresAgentPeerListRevisionTracksPeerData(t *testing.T) {
 	if err != nil || underlayChanged == registrationChanged {
 		t.Fatalf("underlay change ETag = %q, err=%v; want a new revision", underlayChanged, err)
 	}
-	report := peerhealth.Received{Report: peerhealth.Report{Version: 1, ObservedAt: now}, NodeID: "node-a", ReceivedAt: now}
-	reportDocument, _ := json.Marshal(report)
-	if err := store.db.Exec("INSERT INTO peer_health_reports (network_id, node_id, observed_at, received_at, document) VALUES (?, ?, ?, ?, ?::jsonb)", networkID, "node-a", now, report.ReceivedAt, string(reportDocument)).Error; err != nil {
+	report := peerhealth.Received{Report: peerhealth.Report{
+		Version: 1, PublicKey: "test-key", ObservedAt: now,
+		Paths: []peerhealth.Path{{PeerID: "peer-b", PublicKey: "peer-key", State: "healthy", Evidence: "recent_handshake", LastVerifiedHandshake: now, ObservedEndpoint: "8.8.8.8:51820"}},
+	}, NodeID: "node-a", ReceivedAt: now}
+	if err := store.PutPeerHealth(ctx, networkID, report); err != nil {
 		t.Fatal(err)
 	}
-	healthChanged, err := store.AgentPeerListETag(ctx, networkID, "node-a")
-	if err != nil || healthChanged == underlayChanged {
-		t.Fatalf("health change ETag = %q, err=%v; want a new revision", healthChanged, err)
+	healthA, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || healthA == underlayChanged {
+		t.Fatalf("health change ETag = %q, err=%v; want a new revision", healthA, err)
+	}
+	report.ObservedAt = now.Add(3 * time.Second)
+	report.ReceivedAt = report.ObservedAt
+	if err := store.PutPeerHealth(ctx, networkID, report); err != nil {
+		t.Fatal(err)
+	}
+	unchangedHealth, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || unchangedHealth != healthA {
+		t.Fatalf("unchanged endpoint health ETag = %q, err=%v; want stable %q", unchangedHealth, err, healthA)
+	}
+	report.ObservedAt = now.Add(6 * time.Second)
+	report.ReceivedAt = report.ObservedAt
+	report.Paths[0].ObservedEndpoint = "1.1.1.1:51820"
+	if err := store.PutPeerHealth(ctx, networkID, report); err != nil {
+		t.Fatal(err)
+	}
+	report.ObservedAt = now.Add(9 * time.Second)
+	report.ReceivedAt = report.ObservedAt
+	report.Paths[0].ObservedEndpoint = "8.8.8.8:51820"
+	if err := store.PutPeerHealth(ctx, networkID, report); err != nil {
+		t.Fatal(err)
+	}
+	healthRestored, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || healthRestored == healthA {
+		t.Fatalf("A→B→A health revision = %q, err=%v; want monotonic change from %q", healthRestored, err, healthA)
 	}
 }
 
