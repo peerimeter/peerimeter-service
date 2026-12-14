@@ -116,6 +116,8 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			}
 			if err != nil {
 				a.logger.WarnContext(r.Context(), "read verified endpoint observations for peer list", "network_id", networkID, "error", err)
+				w.Header().Del("ETag")
+				w.Header().Del("Cache-Control")
 			} else {
 				observed := peerObservedEndpoints(excludedNodeID, nodes, reports, now)
 				for id, observation := range observed {
@@ -124,6 +126,9 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 					}
 				}
 			}
+		} else {
+			w.Header().Del("ETag")
+			w.Header().Del("Cache-Control")
 		}
 	}
 	for id, value := range nodes {
@@ -185,7 +190,7 @@ func (a *API) recordPeerListDelivered(r *http.Request, networkID, nodeID, revisi
 
 func ifNoneMatch(r *http.Request, etag string) bool {
 	for _, value := range r.Header.Values("If-None-Match") {
-		for _, candidate := range strings.Split(value, ",") {
+		for _, candidate := range splitEntityTags(value) {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
 				return true
@@ -193,6 +198,23 @@ func ifNoneMatch(r *http.Request, etag string) bool {
 		}
 	}
 	return false
+}
+
+func splitEntityTags(value string) []string {
+	var candidates []string
+	start := 0
+	quoted := false
+	for index := 0; index < len(value); index++ {
+		if value[index] == '"' {
+			quoted = !quoted
+			continue
+		}
+		if value[index] == ',' && !quoted {
+			candidates = append(candidates, value[start:index])
+			start = index + 1
+		}
+	}
+	return append(candidates, value[start:])
 }
 
 func (a *API) projectMaintenancePeers(ctx context.Context, networkID string) (map[string]json.RawMessage, bool, error) {

@@ -526,28 +526,84 @@ func (s *Store) AgentPeerListETag(ctx context.Context, networkID, nodeID string)
 	}
 	healthRevision := "none"
 	if len(row.HealthDocument) != 0 {
-		healthRevision = agentPeerHealthListRevision(time.Now().UTC(), row.HealthDocument)
+		report, err := agentPeerListHealthReport(row.HealthDocument)
+		if err != nil {
+			healthRevision = "invalid"
+		} else {
+			healthRevision, err = s.agentPeerHealthListRevision(ctx, networkID, nodeID, time.Now().UTC(), report)
+			if err != nil {
+				return "", err
+			}
+		}
 	}
 	return strconv.FormatInt(row.Version, 10) + ":" + healthRevision, nil
 }
 
-func agentPeerHealthListRevision(now time.Time, document []byte) string {
+func agentPeerListHealthReport(document []byte) (peerhealth.Received, error) {
 	var report peerhealth.Received
 	if err := json.Unmarshal(document, &report); err != nil {
-		return "invalid"
+		return report, err
 	}
+	return report, nil
+}
+
+func (s *Store) agentPeerHealthListRevision(ctx context.Context, networkID, nodeID string, now time.Time, report peerhealth.Received) (string, error) {
+	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
+		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) || report.NodeID != nodeID {
+		return "inactive", nil
+	}
+	nodeIDs := []string{nodeID}
+	seenNodeIDs := map[string]bool{nodeID: true}
+	for _, path := range report.Paths {
+		if !seenNodeIDs[path.PeerID] {
+			nodeIDs = append(nodeIDs, path.PeerID)
+			seenNodeIDs[path.PeerID] = true
+		}
+	}
+	var rows []struct {
+		NodeID   string
+		Document []byte
+	}
+	if err := s.db.WithContext(ctx).Raw(`
+		SELECT node_id, jsonb_build_object(
+			'public_key', document->'public_key',
+			'registered_at', document->'registered_at'
+		) AS document
+		FROM registrations
+		WHERE network_id = ? AND node_id IN ?`, networkID, nodeIDs).Scan(&rows).Error; err != nil {
+		return "", err
+	}
+	registrations := make(map[string]peerhealth.Registration, len(rows))
+	for _, row := range rows {
+		var registration peerhealth.Registration
+		if err := json.Unmarshal(row.Document, &registration); err == nil && registration.PublicKey != "" {
+			registrations[row.NodeID] = registration
+		}
+	}
+	return agentPeerHealthListRevision(now, report, registrations), nil
+}
+
+func agentPeerHealthListRevision(now time.Time, report peerhealth.Received, registrations map[string]peerhealth.Registration) string {
 	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
 		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) {
 		return "inactive"
 	}
+	reporter, ok := registrations[report.NodeID]
+	if !ok || reporter.PublicKey != report.PublicKey || report.ObservedAt.Before(reporter.RegisteredAt) {
+		return "active:none"
+	}
 	observed := make(map[string]string, len(report.Paths))
 	for _, path := range report.Paths {
+		peer, exists := registrations[path.PeerID]
 		if path.PeerID == report.NodeID || path.State != "healthy" || path.Evidence != "recent_handshake" ||
+			!exists || peer.PublicKey != path.PublicKey || report.ObservedAt.Before(peer.RegisteredAt) ||
 			path.LastVerifiedHandshake.IsZero() || path.LastVerifiedHandshake.After(report.ObservedAt) ||
-			path.LastVerifiedHandshake.Before(now.Add(-peerhealth.VerificationWindow)) || path.ObservedEndpoint == "" {
+			path.LastVerifiedHandshake.Before(now.Add(-peerhealth.VerificationWindow)) ||
+			path.LastVerifiedHandshake.Before(reporter.RegisteredAt) || path.LastVerifiedHandshake.Before(peer.RegisteredAt) ||
+			!validAgentObservedEndpoint(path.ObservedEndpoint) {
 			continue
 		}
-		observed[path.PeerID] = path.PublicKey + ":" + path.ObservedEndpoint
+		observed[path.PeerID] = path.ObservedEndpoint
 	}
 	peerIDs := make([]string, 0, len(observed))
 	for peerID := range observed {
@@ -564,6 +620,17 @@ func agentPeerHealthListRevision(now time.Time, document []byte) string {
 	}
 	digest := sha256.Sum256([]byte(signature.String()))
 	return "active:" + hex.EncodeToString(digest[:])
+}
+
+func validAgentObservedEndpoint(raw string) bool {
+	endpoint, err := netip.ParseAddrPort(raw)
+	if err != nil || endpoint.Port() == 0 {
+		return false
+	}
+	address := endpoint.Addr()
+	carrierGradeNAT := netip.MustParsePrefix("100.64.0.0/10")
+	return address.IsGlobalUnicast() && !address.IsPrivate() && !carrierGradeNAT.Contains(address) &&
+		!address.IsLinkLocalUnicast() && address.Zone() == "" && !address.Is4In6()
 }
 
 func (s *Store) ListPeerHealthRegistrations(ctx context.Context, networkID string) (map[string]peerhealth.Registration, error) {
@@ -873,6 +940,12 @@ func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error 
 		return configstore.ErrInvalidID
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var network networkRow
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return configstore.ErrNotFound
+		} else if err != nil {
+			return err
+		}
 		var registration registrationRow
 		registrationResult := tx.Where("network_id = ? AND node_id = ?", networkID, nodeID).Delete(&registration)
 		if registrationResult.Error != nil {
