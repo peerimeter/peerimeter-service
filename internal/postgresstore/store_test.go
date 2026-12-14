@@ -1,7 +1,6 @@
 package postgresstore
 
 import (
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -14,20 +13,20 @@ func TestAgentPeerHealthListRevisionTracksTimeBasedExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	report := peerhealth.Received{
 		Report: peerhealth.Report{
-			Version: 1, ObservedAt: now,
+			Version: 1, PublicKey: "node-key", ObservedAt: now,
 			Paths: []peerhealth.Path{{PeerID: "peer-b", PublicKey: "peer-key", State: "healthy", Evidence: "recent_handshake", LastVerifiedHandshake: now.Add(-2*time.Minute - 59*time.Second), ObservedEndpoint: "198.51.100.1:51820"}},
 		},
 		NodeID: "node-a", ReceivedAt: now,
 	}
-	document, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
+	registrations := map[string]peerhealth.Registration{
+		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-time.Hour)},
+		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
 	}
-	active := agentPeerHealthListRevision(now, document)
-	if got := agentPeerHealthListRevision(now.Add(2*time.Second), document); got == active {
+	active := agentPeerHealthListRevision(now, report, registrations)
+	if got := agentPeerHealthListRevision(now.Add(2*time.Second), report, registrations); got == active {
 		t.Fatal("peer health revision did not change when the last verified handshake expired")
 	}
-	if got := agentPeerHealthListRevision(now.Add(peerhealth.Lifetime+time.Second), document); got == active {
+	if got := agentPeerHealthListRevision(now.Add(peerhealth.Lifetime+time.Second), report, registrations); got == active {
 		t.Fatal("peer health revision did not change when the report expired")
 	}
 }
@@ -41,19 +40,33 @@ func TestAgentPeerHealthListRevisionIgnoresUnchangedObservations(t *testing.T) {
 		},
 		NodeID: "node-a", ReceivedAt: now,
 	}
-	firstDocument, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
+	registrations := map[string]peerhealth.Registration{
+		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-time.Hour)},
+		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
 	}
-	first := agentPeerHealthListRevision(now, firstDocument)
+	first := agentPeerHealthListRevision(now, report, registrations)
 	report.ObservedAt = now.Add(15 * time.Second)
 	report.ReceivedAt = report.ObservedAt
-	secondDocument, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second := agentPeerHealthListRevision(now.Add(15*time.Second), secondDocument); second != first {
+	if second := agentPeerHealthListRevision(now.Add(15*time.Second), report, registrations); second != first {
 		t.Fatalf("unchanged endpoint observations changed revision: first=%q second=%q", first, second)
+	}
+}
+
+func TestAgentPeerHealthListRevisionTracksRegistrationRelativeHandshakeEligibility(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	report := peerhealth.Received{Report: peerhealth.Report{
+		Version: 1, PublicKey: "node-key", ObservedAt: now,
+		Paths: []peerhealth.Path{{PeerID: "peer-b", PublicKey: "peer-key", State: "healthy", Evidence: "recent_handshake", LastVerifiedHandshake: now.Add(-30 * time.Second), ObservedEndpoint: "198.51.100.1:51820"}},
+	}, NodeID: "node-a", ReceivedAt: now}
+	registrations := map[string]peerhealth.Registration{
+		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-20 * time.Second)},
+		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
+	}
+	ineligible := agentPeerHealthListRevision(now, report, registrations)
+	report.Paths[0].LastVerifiedHandshake = now.Add(-15 * time.Second)
+	eligible := agentPeerHealthListRevision(now, report, registrations)
+	if eligible == ineligible {
+		t.Fatal("revision did not change when handshake became eligible after registration")
 	}
 }
 

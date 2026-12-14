@@ -11,6 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 )
 
 func TestPeerListBatchesCLIEligibilityAndKeepsEnrollmentIndependent(t *testing.T) {
@@ -126,6 +129,47 @@ func TestAgentPeerListReturnsNotModifiedForCurrentETag(t *testing.T) {
 	}
 }
 
+func TestAgentPeerListOmitsETagWhenHealthReadFails(t *testing.T) {
+	store := &peerManagedTestStore{
+		revision:  "1:active",
+		nodes:     map[string]json.RawMessage{"node-b": json.RawMessage(`{"node_id":"node-b","public_key":"key"}`)},
+		healthErr: errors.New("health query failed"),
+	}
+	handler := New(Options{Key: "test-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("fallback peer list status = %d: %s", response.Code, response.Body)
+	}
+	if response.Header().Get("ETag") != "" || response.Header().Get("Cache-Control") != "" {
+		t.Fatalf("fallback response retained cache validators: ETag=%q Cache-Control=%q", response.Header().Get("ETag"), response.Header().Get("Cache-Control"))
+	}
+}
+
+func TestIfNoneMatchSplitsOnlyOutsideQuotedTags(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{name: "comma inside a tag is not a list separator", header: `"prefix,*,suffix"`, want: false},
+		{name: "wildcard candidate", header: `"other", *`, want: true},
+		{name: "weak matching tag", header: `W/"current"`, want: true},
+		{name: "matching tag in list", header: `"other", "current"`, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.Header.Set("If-None-Match", test.header)
+			if got := ifNoneMatch(request, `"current"`); got != test.want {
+				t.Errorf("ifNoneMatch() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 type peerManagedTestStore struct {
 	ConfigStore
 	nodes                map[string]json.RawMessage
@@ -135,6 +179,15 @@ type peerManagedTestStore struct {
 	namesCalls           int
 	agentProjectionCalls int
 	revision             string
+	healthErr            error
+}
+
+func (s *peerManagedTestStore) ListPeerHealth(context.Context, string, time.Time) ([]peerhealth.Received, error) {
+	return nil, s.healthErr
+}
+
+func (s *peerManagedTestStore) ListPeerHealthForNode(context.Context, string, string, time.Time) ([]peerhealth.Received, error) {
+	return nil, s.healthErr
 }
 
 func (s *peerManagedTestStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
