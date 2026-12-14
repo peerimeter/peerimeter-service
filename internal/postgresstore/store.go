@@ -25,6 +25,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/endpointaudit"
 	"github.com/peerimeter/peerimeter-service/internal/networking"
 	"github.com/peerimeter/peerimeter-service/internal/noderegistration"
+	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"gorm.io/datatypes"
@@ -436,20 +437,58 @@ func (s *Store) ListRegisteredNodes(ctx context.Context, networkID string) (map[
 	if !networking.ValidID(networkID) {
 		return nil, configstore.ErrInvalidID
 	}
-	var rows []registrationRow
-	if err := s.db.WithContext(ctx).Where("network_id = ?", networkID).Find(&rows).Error; err != nil {
+	type resultRow struct {
+		NodeID   *string
+		Document datatypes.JSON
+	}
+	var rows []resultRow
+	if err := s.db.WithContext(ctx).Table("networks AS network").
+		Select("registrations.node_id, registrations.document").
+		Joins("LEFT JOIN registrations ON registrations.network_id = network.id").
+		Where("network.id = ?", networkID).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	var exists int64
-	if err := s.db.WithContext(ctx).Model(&networkRow{}).Where("id = ?", networkID).Count(&exists).Error; err != nil {
-		return nil, err
-	}
-	if exists == 0 {
+	if len(rows) == 0 {
 		return nil, configstore.ErrNotFound
 	}
 	result := make(map[string]json.RawMessage, len(rows))
 	for _, row := range rows {
-		result[row.NodeID] = json.RawMessage(row.Document)
+		if row.NodeID != nil {
+			result[*row.NodeID] = json.RawMessage(row.Document)
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) ListPeerHealthRegistrations(ctx context.Context, networkID string) (map[string]peerhealth.Registration, error) {
+	if !networking.ValidID(networkID) {
+		return nil, configstore.ErrInvalidID
+	}
+	type resultRow struct {
+		NodeID       *string
+		PublicKey    *string
+		RegisteredAt *string
+	}
+	var rows []resultRow
+	if err := s.db.WithContext(ctx).Table("networks AS network").
+		Select("registrations.node_id, registrations.public_key, registrations.document ->> 'registered_at' AS registered_at").
+		Joins("LEFT JOIN registrations ON registrations.network_id = network.id").
+		Where("network.id = ?", networkID).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, configstore.ErrNotFound
+	}
+	result := make(map[string]peerhealth.Registration, len(rows))
+	for _, row := range rows {
+		if row.NodeID == nil || row.PublicKey == nil {
+			continue
+		}
+		registration := peerhealth.Registration{PublicKey: *row.PublicKey}
+		if row.RegisteredAt != nil {
+			registration.RegisteredAt, _ = time.Parse(time.RFC3339Nano, *row.RegisteredAt)
+		}
+		result[*row.NodeID] = registration
 	}
 	return result, nil
 }
@@ -461,11 +500,11 @@ func (s *Store) ListNodeNames(ctx context.Context, networkID string) (map[string
 	}
 	type resultRow struct {
 		NodeID *string
-		Config datatypes.JSON
+		Name   *string
 	}
 	var rows []resultRow
 	err := s.db.WithContext(ctx).Table("networks AS network").
-		Select("nodes.node_id, nodes.config").
+		Select("nodes.node_id, nodes.config ->> 'name' AS name").
 		Joins("LEFT JOIN nodes ON nodes.network_id = network.id").
 		Where("network.id = ?", networkID).Scan(&rows).Error
 	if err != nil {
@@ -476,14 +515,8 @@ func (s *Store) ListNodeNames(ctx context.Context, networkID string) (map[string
 	}
 	names := make(map[string]string, len(rows))
 	for _, row := range rows {
-		if row.NodeID == nil || len(row.Config) == 0 {
-			continue
-		}
-		var config struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(row.Config, &config) == nil && config.Name != "" {
-			names[*row.NodeID] = config.Name
+		if row.NodeID != nil && row.Name != nil && *row.Name != "" {
+			names[*row.NodeID] = *row.Name
 		}
 	}
 	return names, nil

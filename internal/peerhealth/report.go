@@ -26,3 +26,8 @@ type Received struct {
 	NodeID     string    `json:"node_id"`
 	ReceivedAt time.Time `json:"received_at"`
 }
+
+type Registration struct {
+	PublicKey    string    `json:"public_key"`
+	RegisteredAt time.Time `json:"registered_at"`
+}
