@@ -662,7 +662,7 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 		return base64.StdEncoding.EncodeToString(value)
 	}
 	registerEndpoint := func(nodeID string, publicKey, endpoint string) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(nodeRegistration{Version: 1, PublicKey: publicKey, ListenPort: 51820, PrimaryInterface: "eth0", LocalAddresses: []string{"192.168.1.12/24"}, PublicEndpoint: endpoint})
+		body, _ := json.Marshal(nodeRegistration{Version: 1, PublicKey: publicKey, RevocationKey: key(3), ListenPort: 51820, PrimaryInterface: "eth0", LocalAddresses: []string{"192.168.1.12/24"}, PublicEndpoint: endpoint})
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/networks/net-auto/nodes/"+nodeID+"/registration", strings.NewReader(string(body)))
 		req.Header.Set("Authorization", "Bearer test-static-key")
 		res := httptest.NewRecorder()
@@ -685,7 +685,7 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 	registration.Header.Set("Authorization", "Bearer test-static-key")
 	registrationResponse := httptest.NewRecorder()
 	handler.ServeHTTP(registrationResponse, registration)
-	if registrationResponse.Code != http.StatusOK || !strings.Contains(registrationResponse.Body.String(), `"node_id":"node-a"`) || strings.Contains(registrationResponse.Body.String(), `"node_id":"node-b"`) {
+	if registrationResponse.Code != http.StatusOK || !strings.Contains(registrationResponse.Body.String(), `"node_id":"node-a"`) || strings.Contains(registrationResponse.Body.String(), `"node_id":"node-b"`) || strings.Contains(registrationResponse.Body.String(), `"revocation_key"`) {
 		t.Fatalf("GET own registration = %d %s", registrationResponse.Code, registrationResponse.Body)
 	}
 	first := register("node-a", key(1))

@@ -22,11 +22,11 @@ func TestAgentPeerHealthListRevisionTracksTimeBasedExpiry(t *testing.T) {
 		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-time.Hour)},
 		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
 	}
-	active := agentPeerHealthListRevision(now, report, registrations)
-	if got := agentPeerHealthListRevision(now.Add(2*time.Second), report, registrations); got == active {
+	active := agentPeerHealthListRevision(now, "node-a", report, registrations)
+	if got := agentPeerHealthListRevision(now.Add(2*time.Second), "node-a", report, registrations); got == active {
 		t.Fatal("peer health revision did not change when the last verified handshake expired")
 	}
-	if got := agentPeerHealthListRevision(now.Add(peerhealth.Lifetime+time.Second), report, registrations); got == active {
+	if got := agentPeerHealthListRevision(now.Add(peerhealth.Lifetime+time.Second), "node-a", report, registrations); got == active {
 		t.Fatal("peer health revision did not change when the report expired")
 	}
 }
@@ -44,10 +44,10 @@ func TestAgentPeerHealthListRevisionIgnoresUnchangedObservations(t *testing.T) {
 		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-time.Hour)},
 		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
 	}
-	first := agentPeerHealthListRevision(now, report, registrations)
+	first := agentPeerHealthListRevision(now, "node-a", report, registrations)
 	report.ObservedAt = now.Add(15 * time.Second)
 	report.ReceivedAt = report.ObservedAt
-	if second := agentPeerHealthListRevision(now.Add(15*time.Second), report, registrations); second != first {
+	if second := agentPeerHealthListRevision(now.Add(15*time.Second), "node-a", report, registrations); second != first {
 		t.Fatalf("unchanged endpoint observations changed revision: first=%q second=%q", first, second)
 	}
 }
@@ -62,9 +62,9 @@ func TestAgentPeerHealthListRevisionTracksRegistrationRelativeHandshakeEligibili
 		"node-a": {PublicKey: "node-key", RegisteredAt: now.Add(-20 * time.Second)},
 		"peer-b": {PublicKey: "peer-key", RegisteredAt: now.Add(-time.Hour)},
 	}
-	ineligible := agentPeerHealthListRevision(now, report, registrations)
+	ineligible := agentPeerHealthListRevision(now, "node-a", report, registrations)
 	report.Paths[0].LastVerifiedHandshake = now.Add(-15 * time.Second)
-	eligible := agentPeerHealthListRevision(now, report, registrations)
+	eligible := agentPeerHealthListRevision(now, "node-a", report, registrations)
 	if eligible == ineligible {
 		t.Fatal("revision did not change when handshake became eligible after registration")
 	}

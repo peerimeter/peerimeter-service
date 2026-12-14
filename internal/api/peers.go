@@ -41,17 +41,18 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 				return
 			}
 			if err != nil {
-				a.logger.ErrorContext(r.Context(), "read agent peer list revision", "network_id", networkID, "error", err)
-				writeError(w, http.StatusInternalServerError, "could not list peers")
-				return
-			}
-			etag := `"` + endpointaudit.StableID("agent-peer-list", networkID, excludedNodeID, revision) + `"`
-			w.Header().Set("ETag", etag)
-			w.Header().Set("Cache-Control", "private, no-cache")
-			if ifNoneMatch(r, etag) {
-				a.recordPeerListDelivered(r, networkID, excludedNodeID, endpointaudit.StableID(etag))
-				w.WriteHeader(http.StatusNotModified)
-				return
+				a.logger.WarnContext(r.Context(), "read agent peer list revision; returning an uncached peer list", "network_id", networkID, "error", err)
+				w.Header().Del("ETag")
+				w.Header().Del("Cache-Control")
+			} else {
+				etag := `"` + endpointaudit.StableID("agent-peer-list", networkID, excludedNodeID, revision) + `"`
+				w.Header().Set("ETag", etag)
+				w.Header().Set("Cache-Control", "private, no-cache")
+				if ifNoneMatch(r, etag) {
+					a.recordPeerListDelivered(r, networkID, excludedNodeID, endpointaudit.StableID(etag))
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 			}
 		}
 	}

@@ -148,6 +148,21 @@ func TestAgentPeerListOmitsETagWhenHealthReadFails(t *testing.T) {
 	}
 }
 
+func TestAgentPeerListReturnsUncachedResponseWhenRevisionReadFails(t *testing.T) {
+	store := &peerManagedTestStore{
+		revisionErr: errors.New("revision query failed"),
+		nodes:       map[string]json.RawMessage{"node-b": json.RawMessage(`{"node_id":"node-b","public_key":"key"}`)},
+	}
+	handler := New(Options{Key: "test-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Header().Get("ETag") != "" {
+		t.Fatalf("uncached peer list status=%d ETag=%q: %s", response.Code, response.Header().Get("ETag"), response.Body)
+	}
+}
+
 func TestIfNoneMatchSplitsOnlyOutsideQuotedTags(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -179,6 +194,7 @@ type peerManagedTestStore struct {
 	namesCalls           int
 	agentProjectionCalls int
 	revision             string
+	revisionErr          error
 	healthErr            error
 }
 
@@ -209,7 +225,7 @@ func (s *peerManagedTestStore) ListAgentPeerRegistrations(context.Context, strin
 }
 
 func (s *peerManagedTestStore) AgentPeerListETag(context.Context, string, string) (string, error) {
-	return s.revision, nil
+	return s.revision, s.revisionErr
 }
 
 func (s *peerManagedTestStore) ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error) {

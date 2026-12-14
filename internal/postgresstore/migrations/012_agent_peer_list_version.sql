@@ -1,5 +1,6 @@
 -- +goose Up
 ALTER TABLE networks ADD COLUMN peer_list_version bigint NOT NULL DEFAULT 1;
+ALTER TABLE peer_health_reports ADD COLUMN peer_list_version bigint NOT NULL DEFAULT 1;
 
 -- +goose StatementBegin
 CREATE FUNCTION bump_network_peer_list_version() RETURNS trigger AS $$
@@ -58,3 +59,4 @@ FOR EACH ROW EXECUTE FUNCTION bump_network_peer_list_version();
 DROP TRIGGER registrations_peer_list_version ON registrations;
 DROP FUNCTION bump_network_peer_list_version();
 ALTER TABLE networks DROP COLUMN peer_list_version;
+ALTER TABLE peer_health_reports DROP COLUMN peer_list_version;

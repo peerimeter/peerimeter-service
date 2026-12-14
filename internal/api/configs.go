@@ -51,10 +51,33 @@ func (a *API) getNodeRegistration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read node registration")
 		return
 	}
+	projected, err := agentPeerRegistrationProjection(value)
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "project node registration", "network_id", networkID, "node_id", nodeID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not read node registration")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(value)
+	_, _ = w.Write(projected)
+}
+
+func agentPeerRegistrationProjection(value json.RawMessage) (json.RawMessage, error) {
+	var registration map[string]json.RawMessage
+	if err := json.Unmarshal(value, &registration); err != nil {
+		return nil, err
+	}
+	projection := make(map[string]json.RawMessage)
+	for _, field := range []string{
+		"version", "node_id", "public_key", "registered_at", "tunnel_address", "listen_port",
+		"local_addresses", "primary_interface", "public_endpoint", "endpoint_candidate", "maintenance_endpoint",
+	} {
+		if value, exists := registration[field]; exists {
+			projection[field] = value
+		}
+	}
+	return json.Marshal(projection)
 }
 
 func (a *API) writeConfig(w http.ResponseWriter, value json.RawMessage, err error) {
