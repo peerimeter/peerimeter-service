@@ -16,6 +16,7 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/agentupdate"
 	"github.com/peerimeter/peerimeter-service/internal/cliauth"
 	"github.com/peerimeter/peerimeter-service/internal/configstore"
+	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 	"gorm.io/datatypes"
 )
 
@@ -149,6 +150,77 @@ func TestPostgresAgentUpdateExpiryAndCredentialRevocation(t *testing.T) {
 	}
 	if _, err := store.RetryAgentUpdateJob(ctx, networkID, olderFailed.ID, "operator", now.Add(6*time.Hour), now.Add(30*24*time.Hour)); !errors.Is(err, agentupdate.ErrConflict) {
 		t.Fatalf("retry superseded by newer job error = %v, want ErrConflict", err)
+	}
+}
+
+func TestPostgresAgentPeerListRevisionTracksPeerData(t *testing.T) {
+	dsn := os.Getenv("PEERIMETER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set PEERIMETER_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	store, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	networkID := fmt.Sprintf("etag-%d", now.UnixNano())
+	if err := store.CreateNetwork(ctx, networkID, json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"ETag test","cidr":"10.251.0.0/24"}`, networkID))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.db.Exec("DELETE FROM networks WHERE id = ?", networkID) })
+	document := map[string]any{
+		"version": 1, "node_id": "node-a", "public_key": "test-key", "registered_at": now.Format(time.RFC3339Nano),
+		"tunnel_address": "10.251.0.2", "listen_port": 51820, "local_addresses": []string{"192.0.2.10/24"},
+		"primary_interface": "eth0", "public_endpoint": "192.0.2.10:51820", "last_active": now.Format(time.RFC3339Nano),
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Create(&registrationRow{NetworkID: networkID, NodeID: "node-a", PublicKey: "test-key", Document: encoded}).Error; err != nil {
+		t.Fatal(err)
+	}
+	initial, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	document["last_active"] = now.Add(time.Minute).Format(time.RFC3339Nano)
+	encoded, _ = json.Marshal(document)
+	if err := store.db.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, "node-a").UpdateColumn("document", datatypes.JSON(encoded)).Error; err != nil {
+		t.Fatal(err)
+	}
+	activityOnly, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || activityOnly != initial {
+		t.Fatalf("last_active-only ETag = %q, err=%v; want unchanged %q", activityOnly, err, initial)
+	}
+	document["public_endpoint"] = "192.0.2.11:51820"
+	encoded, _ = json.Marshal(document)
+	if err := store.db.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, "node-a").UpdateColumn("document", datatypes.JSON(encoded)).Error; err != nil {
+		t.Fatal(err)
+	}
+	registrationChanged, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || registrationChanged == initial {
+		t.Fatalf("registration change ETag = %q, err=%v; want a new revision", registrationChanged, err)
+	}
+	document["local_addresses"] = []string{"10.20.0.10/24"}
+	encoded, _ = json.Marshal(document)
+	if err := store.db.Model(&registrationRow{}).Where("network_id = ? AND node_id = ?", networkID, "node-a").UpdateColumn("document", datatypes.JSON(encoded)).Error; err != nil {
+		t.Fatal(err)
+	}
+	underlayChanged, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || underlayChanged == registrationChanged {
+		t.Fatalf("underlay change ETag = %q, err=%v; want a new revision", underlayChanged, err)
+	}
+	report := peerhealth.Received{Report: peerhealth.Report{Version: 1, ObservedAt: now}, NodeID: "node-a", ReceivedAt: now}
+	reportDocument, _ := json.Marshal(report)
+	if err := store.db.Exec("INSERT INTO peer_health_reports (network_id, node_id, observed_at, received_at, document) VALUES (?, ?, ?, ?, ?::jsonb)", networkID, "node-a", now, report.ReceivedAt, string(reportDocument)).Error; err != nil {
+		t.Fatal(err)
+	}
+	healthChanged, err := store.AgentPeerListETag(ctx, networkID, "node-a")
+	if err != nil || healthChanged == underlayChanged {
+		t.Fatalf("health change ETag = %q, err=%v; want a new revision", healthChanged, err)
 	}
 }
 

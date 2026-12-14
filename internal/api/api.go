@@ -206,6 +206,7 @@ func NewWithAuth(options Options) http.Handler {
 		r.Get("/api/v1/networks/{networkID}/peers", a.listAllPeers)
 		r.With(a.authenticateManagement).Put("/api/v1/networks/{networkID}/config", a.putNetwork)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/config", a.getNode)
+		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/registration", a.getNodeRegistration)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/peers", a.listPeers)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/maintenance-config", a.getMaintenanceConfig)
 		r.Get("/api/v1/networks/{networkID}/nodes/{nodeID}/endpoint-recovery", a.endpointRecovery)

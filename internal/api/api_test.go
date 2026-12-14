@@ -681,6 +681,13 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 			t.Fatalf("register %s = %d %s", node.id, res.Code, res.Body)
 		}
 	}
+	registration := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-auto/nodes/node-a/registration", nil)
+	registration.Header.Set("Authorization", "Bearer test-static-key")
+	registrationResponse := httptest.NewRecorder()
+	handler.ServeHTTP(registrationResponse, registration)
+	if registrationResponse.Code != http.StatusOK || !strings.Contains(registrationResponse.Body.String(), `"node_id":"node-a"`) || strings.Contains(registrationResponse.Body.String(), `"node_id":"node-b"`) {
+		t.Fatalf("GET own registration = %d %s", registrationResponse.Code, registrationResponse.Body)
+	}
 	first := register("node-a", key(1))
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"tunnel_address":"10.90.0.1"`) {
 		t.Fatalf("re-register did not preserve address: %d %s", first.Code, first.Body)

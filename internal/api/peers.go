@@ -19,6 +19,10 @@ type agentPeerRegistrationStore interface {
 	ListAgentPeerRegistrations(context.Context, string) (map[string]json.RawMessage, error)
 }
 
+type agentPeerListRevisionStore interface {
+	AgentPeerListETag(context.Context, string, string) (string, error)
+}
+
 func (a *API) listPeers(w http.ResponseWriter, r *http.Request) {
 	networkID, selfID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
 	if !networking.ValidID(networkID) || !networking.ValidID(selfID) {
@@ -29,6 +33,28 @@ func (a *API) listPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkID, excludedNodeID string) {
+	if excludedNodeID != "" {
+		if revisionStore, ok := a.store.(agentPeerListRevisionStore); ok {
+			revision, err := revisionStore.AgentPeerListETag(r.Context(), networkID, excludedNodeID)
+			if errors.Is(err, configstore.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "network not found")
+				return
+			}
+			if err != nil {
+				a.logger.ErrorContext(r.Context(), "read agent peer list revision", "network_id", networkID, "error", err)
+				writeError(w, http.StatusInternalServerError, "could not list peers")
+				return
+			}
+			etag := `"` + endpointaudit.StableID("agent-peer-list", networkID, excludedNodeID, revision) + `"`
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "private, no-cache")
+			if ifNoneMatch(r, etag) {
+				a.recordPeerListDelivered(r, networkID, excludedNodeID, endpointaudit.StableID(etag))
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
 	var nodes map[string]json.RawMessage
 	var err error
 	if excludedNodeID != "" {
@@ -129,21 +155,44 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			peers[id] = withManagedEligibility(value, managed)
 		}
 	}
-	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
+	if excludedNodeID != "" {
 		encoded, err := json.Marshal(peers)
 		if err == nil {
 			revision := endpointaudit.StableID(string(encoded))
-			a.recordAudit(r.Context(), networkID, endpointaudit.Event{
-				Version: 1, EventID: endpointaudit.StableID("peers", excludedNodeID, syncID, revision),
-				Kind: "peer_list_delivered", Origin: "service", NetworkID: networkID, NodeID: excludedNodeID,
-				OccurredAt: time.Now().UTC(), SyncID: syncID, PeerList: revision,
-			})
+			if etag := w.Header().Get("ETag"); etag != "" {
+				revision = endpointaudit.StableID(etag)
+			}
+			a.recordPeerListDelivered(r, networkID, excludedNodeID, revision)
 		}
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Version int                        `json:"version"`
 		Peers   map[string]json.RawMessage `json:"peers"`
 	}{Version: 1, Peers: peers})
+}
+
+func (a *API) recordPeerListDelivered(r *http.Request, networkID, nodeID, revision string) {
+	syncID := endpointaudit.SyncID(auditRequestContext(r))
+	if syncID == "" {
+		return
+	}
+	a.recordAudit(r.Context(), networkID, endpointaudit.Event{
+		Version: 1, EventID: endpointaudit.StableID("peers", nodeID, syncID, revision),
+		Kind: "peer_list_delivered", Origin: "service", NetworkID: networkID, NodeID: nodeID,
+		OccurredAt: time.Now().UTC(), SyncID: syncID, PeerList: revision,
+	})
+}
+
+func ifNoneMatch(r *http.Request, etag string) bool {
+	for _, value := range r.Header.Values("If-None-Match") {
+		for _, candidate := range strings.Split(value, ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *API) projectMaintenancePeers(ctx context.Context, networkID string) (map[string]json.RawMessage, bool, error) {
