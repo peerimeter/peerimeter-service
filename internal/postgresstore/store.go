@@ -2,9 +2,11 @@ package postgresstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,8 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -498,6 +502,68 @@ func (s *Store) ListAgentPeerRegistrations(ctx context.Context, networkID string
 		}
 	}
 	return result, nil
+}
+
+// AgentPeerListETag returns the registration revision and this agent's health-report revision.
+func (s *Store) AgentPeerListETag(ctx context.Context, networkID, nodeID string) (string, error) {
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		return "", configstore.ErrInvalidID
+	}
+	var row struct {
+		Version        int64
+		HealthDocument []byte
+	}
+	result := s.db.WithContext(ctx).Raw(`
+		SELECT network.peer_list_version AS version, health.document AS health_document
+		FROM networks AS network
+		LEFT JOIN peer_health_reports AS health ON health.network_id = network.id AND health.node_id = ?
+		WHERE network.id = ?`, nodeID, networkID).Scan(&row)
+	if result.Error != nil {
+		return "", result.Error
+	}
+	if result.RowsAffected == 0 {
+		return "", configstore.ErrNotFound
+	}
+	healthRevision := "none"
+	if len(row.HealthDocument) != 0 {
+		healthRevision = agentPeerHealthListRevision(time.Now().UTC(), row.HealthDocument)
+	}
+	return strconv.FormatInt(row.Version, 10) + ":" + healthRevision, nil
+}
+
+func agentPeerHealthListRevision(now time.Time, document []byte) string {
+	var report peerhealth.Received
+	if err := json.Unmarshal(document, &report); err != nil {
+		return "invalid"
+	}
+	if report.ObservedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ObservedAt.After(now.Add(10*time.Second)) ||
+		report.ReceivedAt.Before(now.Add(-peerhealth.Lifetime)) || report.ReceivedAt.After(now.Add(10*time.Second)) {
+		return "inactive"
+	}
+	observed := make(map[string]string, len(report.Paths))
+	for _, path := range report.Paths {
+		if path.PeerID == report.NodeID || path.State != "healthy" || path.Evidence != "recent_handshake" ||
+			path.LastVerifiedHandshake.IsZero() || path.LastVerifiedHandshake.After(report.ObservedAt) ||
+			path.LastVerifiedHandshake.Before(now.Add(-peerhealth.VerificationWindow)) || path.ObservedEndpoint == "" {
+			continue
+		}
+		observed[path.PeerID] = path.PublicKey + ":" + path.ObservedEndpoint
+	}
+	peerIDs := make([]string, 0, len(observed))
+	for peerID := range observed {
+		peerIDs = append(peerIDs, peerID)
+	}
+	sort.Strings(peerIDs)
+	var signature strings.Builder
+	signature.WriteString(report.PublicKey)
+	for _, peerID := range peerIDs {
+		signature.WriteByte('\x00')
+		signature.WriteString(peerID)
+		signature.WriteByte('\x00')
+		signature.WriteString(observed[peerID])
+	}
+	digest := sha256.Sum256([]byte(signature.String()))
+	return "active:" + hex.EncodeToString(digest[:])
 }
 
 func (s *Store) ListPeerHealthRegistrations(ctx context.Context, networkID string) (map[string]peerhealth.Registration, error) {

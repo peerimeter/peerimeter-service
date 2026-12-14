@@ -35,6 +35,28 @@ func (a *API) getNode(w http.ResponseWriter, r *http.Request) {
 	a.writeConfig(w, value, err)
 }
 
+func (a *API) getNodeRegistration(w http.ResponseWriter, r *http.Request) {
+	networkID, nodeID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
+	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
+		writeError(w, http.StatusBadRequest, "networkID and nodeID are invalid")
+		return
+	}
+	value, err := a.store.GetRegistration(r.Context(), networkID, nodeID)
+	if errors.Is(err, configstore.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "node registration not found")
+		return
+	}
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "read node registration", "network_id", networkID, "node_id", nodeID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not read node registration")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(value)
+}
+
 func (a *API) writeConfig(w http.ResponseWriter, value json.RawMessage, err error) {
 	if errors.Is(err, configstore.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "configuration not found")

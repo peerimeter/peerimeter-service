@@ -91,6 +91,41 @@ func TestAgentPeerListUsesNarrowRegistrationProjection(t *testing.T) {
 	}
 }
 
+func TestAgentPeerListReturnsNotModifiedForCurrentETag(t *testing.T) {
+	store := &peerManagedTestStore{
+		revision: "1:none",
+		nodes:    map[string]json.RawMessage{"node-b": json.RawMessage(`{"node_id":"node-b","public_key":"key"}`)},
+	}
+	handler := New(Options{Key: "test-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Header().Get("ETag") == "" {
+		t.Fatalf("initial agent peer list status=%d etag=%q: %s", response.Code, response.Header().Get("ETag"), response.Body)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	request.Header.Set("If-None-Match", response.Header().Get("ETag"))
+	unchanged := httptest.NewRecorder()
+	handler.ServeHTTP(unchanged, request)
+	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 {
+		t.Fatalf("unchanged agent peer list status=%d body=%s, want empty 304", unchanged.Code, unchanged.Body)
+	}
+	if store.agentProjectionCalls != 1 {
+		t.Fatalf("registration projection calls = %d, want one", store.agentProjectionCalls)
+	}
+	store.revision = "2:none"
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	request.Header.Set("If-None-Match", response.Header().Get("ETag"))
+	changed := httptest.NewRecorder()
+	handler.ServeHTTP(changed, request)
+	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == response.Header().Get("ETag") || store.agentProjectionCalls != 2 {
+		t.Fatalf("changed agent peer list status=%d etag=%q projectionCalls=%d", changed.Code, changed.Header().Get("ETag"), store.agentProjectionCalls)
+	}
+}
+
 type peerManagedTestStore struct {
 	ConfigStore
 	nodes                map[string]json.RawMessage
@@ -99,6 +134,7 @@ type peerManagedTestStore struct {
 	lookups              int
 	namesCalls           int
 	agentProjectionCalls int
+	revision             string
 }
 
 func (s *peerManagedTestStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
@@ -113,6 +149,10 @@ func (s *peerManagedTestStore) ListNodeNames(context.Context, string) (map[strin
 func (s *peerManagedTestStore) ListAgentPeerRegistrations(context.Context, string) (map[string]json.RawMessage, error) {
 	s.agentProjectionCalls++
 	return s.nodes, nil
+}
+
+func (s *peerManagedTestStore) AgentPeerListETag(context.Context, string, string) (string, error) {
+	return s.revision, nil
 }
 
 func (s *peerManagedTestStore) ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error) {
