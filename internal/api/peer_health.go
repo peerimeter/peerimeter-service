@@ -19,6 +19,10 @@ type peerHealthStore interface {
 	ListPeerHealth(context.Context, string, time.Time) ([]peerhealth.Received, error)
 }
 
+type peerHealthRegistrationStore interface {
+	ListPeerHealthRegistrations(context.Context, string) (map[string]peerhealth.Registration, error)
+}
+
 type healthRegistration struct {
 	PublicKey    string    `json:"public_key"`
 	RegisteredAt time.Time `json:"registered_at"`
@@ -33,6 +37,22 @@ func currentHealthRegistrations(nodes map[string]json.RawMessage) map[string]hea
 		}
 	}
 	return registrations
+}
+
+func (a *API) loadPeerHealthRegistrations(ctx context.Context, networkID string) (map[string]peerhealth.Registration, error) {
+	if store, ok := a.store.(peerHealthRegistrationStore); ok {
+		return store.ListPeerHealthRegistrations(ctx, networkID)
+	}
+	nodes, err := a.store.ListRegisteredNodes(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	current := currentHealthRegistrations(nodes)
+	registrations := make(map[string]peerhealth.Registration, len(current))
+	for id, registration := range current {
+		registrations[id] = peerhealth.Registration{PublicKey: registration.PublicKey, RegisteredAt: registration.RegisteredAt}
+	}
+	return registrations, nil
 }
 
 func (a *API) putPeerHealth(w http.ResponseWriter, r *http.Request) {
@@ -56,15 +76,14 @@ func (a *API) putPeerHealth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "peer health report is invalid")
 		return
 	}
-	nodes, err := a.store.ListRegisteredNodes(r.Context(), networkID)
-	if err != nil || nodes[nodeID] == nil {
+	registrations, err := a.loadPeerHealthRegistrations(r.Context(), networkID)
+	if err != nil || registrations[nodeID].PublicKey == "" {
 		if err == nil {
 			err = configstore.ErrNotFound
 		}
 		a.writePeerHealthError(w, r, err)
 		return
 	}
-	registrations := currentHealthRegistrations(nodes)
 	if registrations[nodeID].PublicKey != report.PublicKey {
 		writeError(w, http.StatusConflict, "reporting node public key does not match its registration")
 		return
@@ -95,7 +114,7 @@ func (a *API) listPeerHealth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "peer health is unavailable")
 		return
 	}
-	nodes, err := a.store.ListRegisteredNodes(r.Context(), networkID)
+	registrations, err := a.loadPeerHealthRegistrations(r.Context(), networkID)
 	if err != nil {
 		a.writePeerHealthError(w, r, err)
 		return
@@ -107,7 +126,6 @@ func (a *API) listPeerHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := make([]peerhealth.Received, 0, len(reports))
-	registrations := currentHealthRegistrations(nodes)
 	current := func(nodeID, key string, observedAt time.Time) bool {
 		registration, exists := registrations[nodeID]
 		return exists && registration.PublicKey == key && !observedAt.Before(registration.RegisteredAt)
