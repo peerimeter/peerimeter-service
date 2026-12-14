@@ -76,12 +76,29 @@ func TestPeerListBatchesCLIEligibilityAndKeepsEnrollmentIndependent(t *testing.T
 	}
 }
 
+func TestAgentPeerListUsesNarrowRegistrationProjection(t *testing.T) {
+	store := &peerManagedTestStore{nodes: map[string]json.RawMessage{"node-b": json.RawMessage(`{"node_id":"node-b","public_key":"key"}`)}}
+	handler := New(Options{Key: "test-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-a/nodes/node-a/peers", nil)
+	request.Header.Set("Authorization", "Bearer "+networkToken("test-key", "net-a"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("agent peer list status = %d: %s", response.Code, response.Body)
+	}
+	if store.agentProjectionCalls != 1 || store.namesCalls != 0 || store.lookups != 0 {
+		t.Fatalf("agent peer queries: projection=%d names=%d eligibility=%d, want 1/0/0", store.agentProjectionCalls, store.namesCalls, store.lookups)
+	}
+}
+
 type peerManagedTestStore struct {
 	ConfigStore
-	nodes     map[string]json.RawMessage
-	active    map[string]bool
-	lookupErr error
-	lookups   int
+	nodes                map[string]json.RawMessage
+	active               map[string]bool
+	lookupErr            error
+	lookups              int
+	namesCalls           int
+	agentProjectionCalls int
 }
 
 func (s *peerManagedTestStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
@@ -89,7 +106,13 @@ func (s *peerManagedTestStore) ListRegisteredNodes(context.Context, string) (map
 }
 
 func (s *peerManagedTestStore) ListNodeNames(context.Context, string) (map[string]string, error) {
+	s.namesCalls++
 	return nil, nil
+}
+
+func (s *peerManagedTestStore) ListAgentPeerRegistrations(context.Context, string) (map[string]json.RawMessage, error) {
+	s.agentProjectionCalls++
+	return s.nodes, nil
 }
 
 func (s *peerManagedTestStore) ActiveCLIDeviceIDs(context.Context, string) (map[string]bool, error) {

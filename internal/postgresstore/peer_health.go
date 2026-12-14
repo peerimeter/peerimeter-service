@@ -24,9 +24,19 @@ func (s *Store) PutPeerHealth(ctx context.Context, networkID string, report peer
 }
 
 func (s *Store) ListPeerHealth(ctx context.Context, networkID string, since time.Time) ([]peerhealth.Received, error) {
-	rows, err := s.db.WithContext(ctx).Raw(
-		"SELECT document FROM peer_health_reports WHERE network_id = ? AND received_at >= ?", networkID, since,
-	).Rows()
+	return s.listPeerHealth(ctx, networkID, "", since)
+}
+
+func (s *Store) ListPeerHealthForNode(ctx context.Context, networkID, nodeID string, since time.Time) ([]peerhealth.Received, error) {
+	return s.listPeerHealth(ctx, networkID, nodeID, since)
+}
+
+func (s *Store) listPeerHealth(ctx context.Context, networkID, nodeID string, since time.Time) ([]peerhealth.Received, error) {
+	query := s.db.WithContext(ctx).Raw("SELECT document FROM peer_health_reports WHERE network_id = ? AND received_at >= ?", networkID, since)
+	if nodeID != "" {
+		query = s.db.WithContext(ctx).Raw("SELECT document FROM peer_health_reports WHERE network_id = ? AND node_id = ? AND received_at >= ?", networkID, nodeID, since)
+	}
+	rows, err := query.Rows()
 	if err != nil {
 		return nil, err
 	}
