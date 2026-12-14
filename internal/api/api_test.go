@@ -734,7 +734,7 @@ func TestNodeRegistrationAllocatesUniqueAddressAndPersistsPeer(t *testing.T) {
 	peers.Header.Set("Authorization", "Bearer test-static-key")
 	peerRes := httptest.NewRecorder()
 	handler.ServeHTTP(peerRes, peers)
-	if peerRes.Code != http.StatusOK || !strings.Contains(peerRes.Body.String(), `"node-b"`) || strings.Contains(peerRes.Body.String(), `"node-a"`) || !strings.Contains(peerRes.Body.String(), `"name":"Peer B"`) || strings.Contains(peerRes.Body.String(), "secret-value") {
+	if peerRes.Code != http.StatusOK || !strings.Contains(peerRes.Body.String(), `"node-b"`) || strings.Contains(peerRes.Body.String(), `"node-a"`) || strings.Contains(peerRes.Body.String(), "Peer B") || strings.Contains(peerRes.Body.String(), "secret-value") {
 		t.Fatalf("registered peers = %d %s", peerRes.Code, peerRes.Body)
 	}
 	allPeers := httptest.NewRequest(http.MethodGet, "/api/v1/networks/net-auto/peers", nil)
