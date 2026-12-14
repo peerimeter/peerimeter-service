@@ -504,7 +504,13 @@ func (s *Store) ListNodeNames(ctx context.Context, networkID string) (map[string
 	}
 	var rows []resultRow
 	err := s.db.WithContext(ctx).Table("networks AS network").
-		Select("nodes.node_id, nodes.config ->> 'name' AS name").
+		Select(`nodes.node_id, CASE WHEN jsonb_typeof(nodes.config) = 'object' THEN (
+			SELECT field.value #>> '{}'
+			FROM jsonb_each(nodes.config) AS field(key, value)
+			WHERE lower(field.key) = 'name' AND jsonb_typeof(field.value) = 'string'
+			ORDER BY (field.key = 'name') DESC, field.key
+			LIMIT 1
+		) END AS name`).
 		Joins("LEFT JOIN nodes ON nodes.network_id = network.id").
 		Where("network.id = ?", networkID).Scan(&rows).Error
 	if err != nil {
