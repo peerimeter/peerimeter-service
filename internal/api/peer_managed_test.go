@@ -186,6 +186,10 @@ func (s *peerManagedTestStore) ListPeerHealth(context.Context, string, time.Time
 	return nil, s.healthErr
 }
 
+func (s *peerManagedTestStore) PutPeerHealth(context.Context, string, peerhealth.Received) error {
+	return nil
+}
+
 func (s *peerManagedTestStore) ListPeerHealthForNode(context.Context, string, string, time.Time) ([]peerhealth.Received, error) {
 	return nil, s.healthErr
 }
