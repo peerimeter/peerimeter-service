@@ -19,6 +19,10 @@ type peerHealthStore interface {
 	ListPeerHealth(context.Context, string, time.Time) ([]peerhealth.Received, error)
 }
 
+type peerHealthNodeStore interface {
+	ListPeerHealthForNode(context.Context, string, string, time.Time) ([]peerhealth.Received, error)
+}
+
 type peerHealthRegistrationStore interface {
 	ListPeerHealthRegistrations(context.Context, string) (map[string]peerhealth.Registration, error)
 }

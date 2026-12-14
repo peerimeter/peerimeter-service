@@ -15,6 +15,10 @@ import (
 	"github.com/peerimeter/peerimeter-service/internal/peerhealth"
 )
 
+type agentPeerRegistrationStore interface {
+	ListAgentPeerRegistrations(context.Context, string) (map[string]json.RawMessage, error)
+}
+
 func (a *API) listPeers(w http.ResponseWriter, r *http.Request) {
 	networkID, selfID := chi.URLParam(r, "networkID"), chi.URLParam(r, "nodeID")
 	if !networking.ValidID(networkID) || !networking.ValidID(selfID) {
@@ -25,7 +29,17 @@ func (a *API) listPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkID, excludedNodeID string) {
-	nodes, err := a.store.ListRegisteredNodes(r.Context(), networkID)
+	var nodes map[string]json.RawMessage
+	var err error
+	if excludedNodeID != "" {
+		if store, ok := a.store.(agentPeerRegistrationStore); ok {
+			nodes, err = store.ListAgentPeerRegistrations(r.Context(), networkID)
+		} else {
+			nodes, err = a.store.ListRegisteredNodes(r.Context(), networkID)
+		}
+	} else {
+		nodes, err = a.store.ListRegisteredNodes(r.Context(), networkID)
+	}
 	if errors.Is(err, configstore.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "network not found")
 		return
@@ -51,20 +65,29 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			return
 		}
 	}
-	names, err := a.store.ListNodeNames(r.Context(), networkID)
-	if err != nil {
-		if !errors.Is(err, configstore.ErrNotFound) {
-			a.logger.ErrorContext(r.Context(), "list peer display names", "error", err)
-			writeError(w, http.StatusInternalServerError, "could not list peers")
-			return
+	names := map[string]string(nil)
+	if excludedNodeID == "" {
+		names, err = a.store.ListNodeNames(r.Context(), networkID)
+		if err != nil {
+			if !errors.Is(err, configstore.ErrNotFound) {
+				a.logger.ErrorContext(r.Context(), "list peer display names", "error", err)
+				writeError(w, http.StatusInternalServerError, "could not list peers")
+				return
+			}
+			names = nil
 		}
-		names = nil
 	}
 	peers := make(map[string]json.RawMessage, len(nodes))
 	if excludedNodeID != "" {
 		if healthStore, ok := a.store.(peerHealthStore); ok {
 			now := time.Now().UTC()
-			reports, err := healthStore.ListPeerHealth(r.Context(), networkID, now.Add(-peerhealth.Lifetime))
+			var reports []peerhealth.Received
+			var err error
+			if nodeStore, ok := a.store.(peerHealthNodeStore); ok {
+				reports, err = nodeStore.ListPeerHealthForNode(r.Context(), networkID, excludedNodeID, now.Add(-peerhealth.Lifetime))
+			} else {
+				reports, err = healthStore.ListPeerHealth(r.Context(), networkID, now.Add(-peerhealth.Lifetime))
+			}
 			if err != nil {
 				a.logger.WarnContext(r.Context(), "read verified endpoint observations for peer list", "network_id", networkID, "error", err)
 			} else {
@@ -84,25 +107,27 @@ func (a *API) listPeersResponse(w http.ResponseWriter, r *http.Request, networkI
 			}
 		}
 	}
-	for id, name := range names {
-		if _, exists := peers[id]; exists {
-			peers[id] = withDisplayName(peers[id], name)
+	if excludedNodeID == "" {
+		for id, name := range names {
+			if _, exists := peers[id]; exists {
+				peers[id] = withDisplayName(peers[id], name)
+			}
 		}
-	}
-	activeCLIDeviceIDs := map[string]bool{}
-	if identityStore, ok := a.store.(CLIPeerEligibilityStore); ok {
-		var lookupErr error
-		activeCLIDeviceIDs, lookupErr = identityStore.ActiveCLIDeviceIDs(r.Context(), networkID)
-		if lookupErr != nil {
-			a.logger.WarnContext(r.Context(), "load active CLI devices for peer eligibility", "network_id", networkID, "error", lookupErr)
-			activeCLIDeviceIDs = nil
+		activeCLIDeviceIDs := map[string]bool{}
+		if identityStore, ok := a.store.(CLIPeerEligibilityStore); ok {
+			var lookupErr error
+			activeCLIDeviceIDs, lookupErr = identityStore.ActiveCLIDeviceIDs(r.Context(), networkID)
+			if lookupErr != nil {
+				a.logger.WarnContext(r.Context(), "load active CLI devices for peer eligibility", "network_id", networkID, "error", lookupErr)
+				activeCLIDeviceIDs = nil
+			}
 		}
-	}
-	for id, value := range peers {
-		registration, ok := decodeAgentUpdateRegistration(value)
-		managed := ok && registration.eligible && (registration.AuthType == "enrollment_token" ||
-			(registration.AuthType == "cli_credential" && activeCLIDeviceIDs[registration.DeviceID]))
-		peers[id] = withManagedEligibility(value, managed)
+		for id, value := range peers {
+			registration, ok := decodeAgentUpdateRegistration(value)
+			managed := ok && registration.eligible && (registration.AuthType == "enrollment_token" ||
+				(registration.AuthType == "cli_credential" && activeCLIDeviceIDs[registration.DeviceID]))
+			peers[id] = withManagedEligibility(value, managed)
+		}
 	}
 	if syncID := endpointaudit.SyncID(auditRequestContext(r)); excludedNodeID != "" && syncID != "" {
 		encoded, err := json.Marshal(peers)

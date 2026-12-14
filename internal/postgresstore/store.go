@@ -460,6 +460,46 @@ func (s *Store) ListRegisteredNodes(ctx context.Context, networkID string) (map[
 	return result, nil
 }
 
+// ListAgentPeerRegistrations projects only fields consumed by the agent peer sync.
+func (s *Store) ListAgentPeerRegistrations(ctx context.Context, networkID string) (map[string]json.RawMessage, error) {
+	if !networking.ValidID(networkID) {
+		return nil, configstore.ErrInvalidID
+	}
+	type resultRow struct {
+		NodeID   *string
+		Document datatypes.JSON
+	}
+	var rows []resultRow
+	if err := s.db.WithContext(ctx).Table("networks AS network").
+		Select(`registrations.node_id, jsonb_strip_nulls(jsonb_build_object(
+			'version', registrations.document->'version',
+			'node_id', registrations.document->'node_id',
+			'public_key', registrations.document->'public_key',
+			'registered_at', registrations.document->'registered_at',
+			'tunnel_address', registrations.document->'tunnel_address',
+			'listen_port', registrations.document->'listen_port',
+			'local_addresses', registrations.document->'local_addresses',
+			'primary_interface', registrations.document->'primary_interface',
+			'public_endpoint', registrations.document->'public_endpoint',
+			'endpoint_candidate', registrations.document->'endpoint_candidate',
+			'maintenance_endpoint', registrations.document->'maintenance_endpoint'
+		)) AS document`).
+		Joins("LEFT JOIN registrations ON registrations.network_id = network.id").
+		Where("network.id = ?", networkID).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, configstore.ErrNotFound
+	}
+	result := make(map[string]json.RawMessage, len(rows))
+	for _, row := range rows {
+		if row.NodeID != nil {
+			result[*row.NodeID] = json.RawMessage(row.Document)
+		}
+	}
+	return result, nil
+}
+
 func (s *Store) ListPeerHealthRegistrations(ctx context.Context, networkID string) (map[string]peerhealth.Registration, error) {
 	if !networking.ValidID(networkID) {
 		return nil, configstore.ErrInvalidID
