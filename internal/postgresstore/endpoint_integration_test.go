@@ -87,6 +87,38 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 		t.Fatalf("WireGuard socket candidate source missing from audit: %s", candidateAudit)
 	}
 	firstRevision := node.Candidate.Revision
+	projectedNodes, err := store.ListEndpointRecoveryRegistrations(ctx, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projectedRegistration map[string]json.RawMessage
+	if err := json.Unmarshal(projectedNodes["a"], &projectedRegistration); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"public_key", "registered_at", "endpoint_candidate"} {
+		if _, ok := projectedRegistration[field]; !ok {
+			t.Errorf("recovery projection omitted %q: %s", field, projectedNodes["a"])
+		}
+	}
+	for _, field := range []string{"primary_interface", "local_addresses", "public_endpoint", "listen_port"} {
+		if _, ok := projectedRegistration[field]; ok {
+			t.Errorf("recovery projection included unrelated %q: %s", field, projectedNodes["a"])
+		}
+	}
+	var projectedCandidate map[string]json.RawMessage
+	if err := json.Unmarshal(projectedRegistration["endpoint_candidate"], &projectedCandidate); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"revision", "wireguard_endpoint", "received_at"} {
+		if _, ok := projectedCandidate[field]; !ok {
+			t.Errorf("candidate projection omitted %q: %s", field, projectedRegistration["endpoint_candidate"])
+		}
+	}
+	for _, field := range []string{"endpoint", "source", "observed_at", "latest_observed_at"} {
+		if _, ok := projectedCandidate[field]; ok {
+			t.Errorf("candidate projection included unrelated %q: %s", field, projectedRegistration["endpoint_candidate"])
+		}
+	}
 	a["public_endpoint"] = "198.51.100.20:51820"
 	a["endpoint_candidate"] = map[string]any{"endpoint": "198.51.100.3:42000", "wireguard_endpoint": "198.51.100.3:51820", "source": "standalone_stun", "observed_at": now.Add(time.Second)}
 	response = call(http.MethodPut, "/nodes/a/registration", a, http.StatusOK)

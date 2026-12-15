@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -48,6 +49,38 @@ func TestEndpointRecoveryHealthReportsFallsBackForLegacyStore(t *testing.T) {
 	}
 }
 
+func TestEndpointRecoveryRegistrationsUsesProjectionWhenAvailable(t *testing.T) {
+	want := map[string]json.RawMessage{"node-a": json.RawMessage(`{"public_key":"key-a"}`)}
+	store := &projectedEndpointRecoveryRegistrationStore{registrations: want}
+
+	got, err := endpointRecoveryRegistrations(context.Background(), store, "network-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.projectionCalls != 1 || store.fullCalls != 0 {
+		t.Fatalf("registration queries: projected=%d full=%d, want 1/0", store.projectionCalls, store.fullCalls)
+	}
+	if string(got["node-a"]) != string(want["node-a"]) {
+		t.Fatalf("projected registrations = %#v, want %#v", got, want)
+	}
+}
+
+func TestEndpointRecoveryRegistrationsFallsBackForLegacyStore(t *testing.T) {
+	want := map[string]json.RawMessage{"node-a": json.RawMessage(`{"public_key":"key-a","extra":"legacy"}`)}
+	store := &legacyEndpointRecoveryRegistrationStore{registrations: want}
+
+	got, err := endpointRecoveryRegistrations(context.Background(), store, "network-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.fullCalls != 1 {
+		t.Fatalf("full registration queries = %d, want 1", store.fullCalls)
+	}
+	if string(got["node-a"]) != string(want["node-a"]) {
+		t.Fatalf("legacy registrations = %#v, want %#v", got, want)
+	}
+}
+
 type scopedEndpointRecoveryHealthStore struct {
 	nodeReports  []peerhealth.Received
 	networkID    string
@@ -90,4 +123,32 @@ func (s *legacyEndpointRecoveryHealthStore) ListPeerHealth(_ context.Context, ne
 	s.networkID = networkID
 	s.since = since
 	return s.reports, nil
+}
+
+type projectedEndpointRecoveryRegistrationStore struct {
+	ConfigStore
+	registrations   map[string]json.RawMessage
+	projectionCalls int
+	fullCalls       int
+}
+
+func (s *projectedEndpointRecoveryRegistrationStore) ListEndpointRecoveryRegistrations(context.Context, string) (map[string]json.RawMessage, error) {
+	s.projectionCalls++
+	return s.registrations, nil
+}
+
+func (s *projectedEndpointRecoveryRegistrationStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
+	s.fullCalls++
+	return nil, nil
+}
+
+type legacyEndpointRecoveryRegistrationStore struct {
+	ConfigStore
+	registrations map[string]json.RawMessage
+	fullCalls     int
+}
+
+func (s *legacyEndpointRecoveryRegistrationStore) ListRegisteredNodes(context.Context, string) (map[string]json.RawMessage, error) {
+	s.fullCalls++
+	return s.registrations, nil
 }

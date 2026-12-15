@@ -24,6 +24,10 @@ const (
 	recoveryWindow   = 35 * time.Second
 )
 
+type endpointRecoveryRegistrationStore interface {
+	ListEndpointRecoveryRegistrations(context.Context, string) (map[string]json.RawMessage, error)
+}
+
 type endpointRecoveryOffer struct {
 	AttemptID         string    `json:"attempt_id"`
 	PeerID            string    `json:"peer_id"`
@@ -49,7 +53,7 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "networkID and nodeID are invalid")
 		return
 	}
-	nodes, err := a.store.ListRegisteredNodes(r.Context(), networkID)
+	nodes, err := endpointRecoveryRegistrations(r.Context(), a.store, networkID)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "network not found")
@@ -131,6 +135,13 @@ func endpointRecoveryHealthReports(ctx context.Context, store peerHealthStore, n
 		return nodeStore.ListPeerHealthForNode(ctx, networkID, nodeID, since)
 	}
 	return store.ListPeerHealth(ctx, networkID, since)
+}
+
+func endpointRecoveryRegistrations(ctx context.Context, store ConfigStore, networkID string) (map[string]json.RawMessage, error) {
+	if projectionStore, ok := store.(endpointRecoveryRegistrationStore); ok {
+		return projectionStore.ListEndpointRecoveryRegistrations(ctx, networkID)
+	}
+	return store.ListRegisteredNodes(ctx, networkID)
 }
 
 func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID string, nodes map[string]json.RawMessage, now time.Time) []endpointRecoveryOffer {
