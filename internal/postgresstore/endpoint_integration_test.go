@@ -179,6 +179,7 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 		WHERE network_id = ? AND node_id = 'a'`, now.Add(-time.Minute).Format(time.RFC3339Nano), network).Error; err != nil {
 		t.Fatal(err)
 	}
+	store.recoveryRegistrationCache.invalidate(network)
 	history := call(http.MethodGet, "/nodes/a/endpoint-recovery?history=1", nil, http.StatusOK)
 	if !bytes.Contains(history, []byte(`"peer_endpoint":"198.51.100.8:62350"`)) {
 		t.Fatalf("verified path unavailable for startup revalidation: %s", history)
@@ -192,6 +193,18 @@ func TestPostgresEndpointRecoveryContract(t *testing.T) {
 	}
 	if err := json.Unmarshal(response, &peerNode); err != nil || peerNode.Candidate.Revision == "" {
 		t.Fatalf("peer endpoint candidate missing revision: %s", response)
+	}
+	projectedNodes, err = store.ListEndpointRecoveryRegistrations(ctx, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projectedPeer struct {
+		Candidate struct {
+			Revision string `json:"revision"`
+		} `json:"endpoint_candidate"`
+	}
+	if err := json.Unmarshal(projectedNodes["b"], &projectedPeer); err != nil || projectedPeer.Candidate.Revision != peerNode.Candidate.Revision {
+		t.Fatalf("registration cache did not refresh after update: projected=%s response=%s", projectedNodes["b"], response)
 	}
 	attemptID := endpointaudit.StableID("unverified-recovery-attempt")
 	completedAt := time.Now().UTC().Add(-65 * time.Second)
