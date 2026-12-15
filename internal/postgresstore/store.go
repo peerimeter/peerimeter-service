@@ -44,7 +44,10 @@ var migrationFiles embed.FS
 
 const advisoryLockKey int64 = 0x70656572696d6574
 
-type Store struct{ db *gorm.DB }
+type Store struct {
+	db                        *gorm.DB
+	recoveryRegistrationCache endpointRecoveryRegistrationCache
+}
 
 // TLSOptions configures PostgreSQL certificate trust and explicit sslmode=require use.
 type TLSOptions struct {
@@ -469,6 +472,10 @@ func (s *Store) ListEndpointRecoveryRegistrations(ctx context.Context, networkID
 	if !networking.ValidID(networkID) {
 		return nil, configstore.ErrInvalidID
 	}
+	return s.recoveryRegistrationCache.load(ctx, networkID, s.queryEndpointRecoveryRegistrations)
+}
+
+func (s *Store) queryEndpointRecoveryRegistrations(ctx context.Context, networkID string) (map[string]json.RawMessage, error) {
 	type resultRow struct {
 		NodeID   *string
 		Document datatypes.JSON
@@ -857,6 +864,9 @@ func (s *Store) RegisterNode(ctx context.Context, networkID, nodeID string, valu
 	if isDuplicatePublicEndpointError(err) {
 		return nil, configstore.ErrDuplicateEndpoint
 	}
+	if err == nil {
+		s.recoveryRegistrationCache.invalidate(networkID)
+	}
 	return output, err
 }
 
@@ -991,7 +1001,7 @@ func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error 
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) {
 		return configstore.ErrInvalidID
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var network networkRow
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 			return configstore.ErrNotFound
@@ -1013,13 +1023,17 @@ func (s *Store) DeleteNode(ctx context.Context, networkID, nodeID string) error 
 		}
 		return nil
 	})
+	if err == nil {
+		s.recoveryRegistrationCache.invalidate(networkID)
+	}
+	return err
 }
 
 func (s *Store) DeleteNodeIfRevocationKey(ctx context.Context, networkID, nodeID, expectedKey string) error {
 	if !networking.ValidID(networkID) || !networking.ValidID(nodeID) || expectedKey == "" {
 		return configstore.ErrInvalidID
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var network networkRow
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND metadata IS NOT NULL", networkID).First(&network).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 			return configstore.ErrNotFound
@@ -1044,4 +1058,8 @@ func (s *Store) DeleteNodeIfRevocationKey(ctx context.Context, networkID, nodeID
 		var node nodeRow
 		return tx.Where("network_id = ? AND node_id = ?", networkID, nodeID).Delete(&node).Error
 	})
+	if err == nil {
+		s.recoveryRegistrationCache.invalidate(networkID)
+	}
+	return err
 }
