@@ -64,7 +64,7 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	healthReports, err := healthStore.ListPeerHealth(r.Context(), networkID, now.Add(-peerhealth.Lifetime))
+	healthReports, err := endpointRecoveryHealthReports(r.Context(), healthStore, networkID, nodeID, now.Add(-peerhealth.Lifetime))
 	if err != nil {
 		a.logger.ErrorContext(r.Context(), "read peer observations for endpoint recovery", "network_id", networkID, "error", err)
 		writeError(w, http.StatusInternalServerError, "could not read endpoint recovery")
@@ -124,6 +124,13 @@ func (a *API) endpointRecovery(w http.ResponseWriter, r *http.Request) {
 		Offers  []endpointRecoveryOffer `json:"offers"`
 		History []endpointRecoveryOffer `json:"revalidation_offers,omitempty"`
 	}{1, responseNow, offers, history})
+}
+
+func endpointRecoveryHealthReports(ctx context.Context, store peerHealthStore, networkID, nodeID string, since time.Time) ([]peerhealth.Received, error) {
+	if nodeStore, ok := store.(peerHealthNodeStore); ok {
+		return nodeStore.ListPeerHealthForNode(ctx, networkID, nodeID, since)
+	}
+	return store.ListPeerHealth(ctx, networkID, since)
 }
 
 func (a *API) previousRecoveryOffers(ctx context.Context, networkID, nodeID string, nodes map[string]json.RawMessage, now time.Time) []endpointRecoveryOffer {
