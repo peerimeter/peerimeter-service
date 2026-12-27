@@ -783,7 +783,7 @@ func (s *cliAuthAPIStore) DenyCLIAuthorization(_ context.Context, id string, _ t
 
 func (s *cliAuthAPIStore) ExchangeCLIAuthCode(_ context.Context, codeHash, challenge, callback, credentialID, tokenHash string, now time.Time) (cliauth.Credential, error) {
 	if s.request.CodeHash != codeHash || s.request.CodeChallenge != challenge || s.request.CallbackURI != callback || now.After(s.request.CodeExpiresAt) || s.request.Status != "approved" {
-		return cliauth.Credential{}, errors.New("invalid code")
+		return cliauth.Credential{}, cliauth.ErrNotFound
 	}
 	s.request.Status = "consumed"
 	s.tokenHash = tokenHash
@@ -866,4 +866,120 @@ func containsNetwork(networks []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestCLIQRCodeAuthorizationApprovalAndPKCEExchange(t *testing.T) {
+	verifier := strings.Repeat("v", 43)
+	challengeBytes := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
+	fileStore, err := configstore.Open(filepath.Join(t.TempDir(), "config.json"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileStore.Close()
+	if err := fileStore.CreateNetwork(context.Background(), "network-a", json.RawMessage(`{"version":1,"id":"network-a","name":"Network A","cidr":"10.20.0.0/24"}`)); err != nil {
+		t.Fatal(err)
+	}
+	store := &cliAuthAPIStore{ConfigStore: fileStore}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	create := jsonRequest(t, http.MethodPost, "/api/v1/cli/authorization", map[string]string{
+		"device_id":      strings.Repeat("d", 43),
+		"state":          strings.Repeat("s", 43),
+		"code_challenge": challenge,
+		"device_name":    "Headless Server",
+		"auth_mode":      cliAuthModeQRCode,
+	})
+	created := serveJSON(t, handler, create, http.StatusCreated)
+	requestID := created["request_id"].(string)
+	if !strings.Contains(created["authorization_url"].(string), "cli_request="+requestID) {
+		t.Fatalf("authorization URL does not carry the request ID: %#v", created)
+	}
+
+	get := httptest.NewRequest(http.MethodGet, "/api/v1/cli/authorization/"+requestID, nil)
+	get.Header.Set("Authorization", "Bearer admin-key")
+	got := serveJSON(t, handler, get, http.StatusOK)
+	if got["status"] != "pending" || got["auth_mode"] != cliAuthModeQRCode {
+		t.Fatalf("pending QR authorization response = %#v", got)
+	}
+
+	approve := jsonRequest(t, http.MethodPost, "/api/v1/cli/authorization/"+requestID+"/approve", map[string]any{
+		"device_name": "Headless Server", "network_ids": []string{"network-a"},
+	})
+	approve.Header.Set("Authorization", "Bearer admin-key")
+	approved := serveJSON(t, handler, approve, http.StatusOK)
+	code, ok := approved["code"].(string)
+	if !ok || !cliQRCodePattern.MatchString(code) {
+		t.Fatalf("approval code = %#v, want 8 digits", approved["code"])
+	}
+	if approved["auth_mode"] != cliAuthModeQRCode {
+		t.Fatalf("approval auth_mode = %#v, want %q", approved["auth_mode"], cliAuthModeQRCode)
+	}
+	if _, hasCallback := approved["callback_url"]; hasCallback {
+		t.Fatalf("QR approval should not return callback_url: %#v", approved)
+	}
+
+	// Wrong request_id is rejected.
+	badExchange := jsonRequest(t, http.MethodPost, "/api/v1/cli/token", map[string]string{
+		"request_id":    strings.Repeat("x", 43),
+		"code":          code,
+		"redirect_uri":  cliQRCodeCallbackURI,
+		"code_verifier": verifier,
+	})
+	badResp := httptest.NewRecorder()
+	handler.ServeHTTP(badResp, badExchange)
+	if badResp.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong request_id exchange status = %d, want 401", badResp.Code)
+	}
+
+	// Formatted code with space is accepted.
+	formattedCode := code[:4] + " " + code[4:]
+	exchange := jsonRequest(t, http.MethodPost, "/api/v1/cli/token", map[string]string{
+		"request_id":    requestID,
+		"code":          formattedCode,
+		"redirect_uri":  cliQRCodeCallbackURI,
+		"code_verifier": verifier,
+	})
+	issued := serveJSON(t, handler, exchange, http.StatusOK)
+	credential, credOK := issued["credential"].(string)
+	credentialID, idOK := issued["credential_id"].(string)
+	if !credOK || credential == "" || !idOK || credentialID == "" {
+		t.Fatalf("QR credential exchange response = %#v", issued)
+	}
+}
+
+func TestCLIQRCodeAuthorizationDenyAndValidation(t *testing.T) {
+	verifier := strings.Repeat("v", 43)
+	challengeBytes := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
+	store := &cliAuthAPIStore{}
+	handler := New(Options{Key: "admin-key", PublicURL: "https://service.example", Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	invalidMode := jsonRequest(t, http.MethodPost, "/api/v1/cli/authorization", map[string]string{
+		"device_id":      strings.Repeat("d", 43),
+		"state":          strings.Repeat("s", 43),
+		"code_challenge": challenge,
+		"auth_mode":      "invalid",
+	})
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, invalidMode)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("invalid auth_mode status = %d, want 400", resp.Code)
+	}
+
+	create := jsonRequest(t, http.MethodPost, "/api/v1/cli/authorization", map[string]string{
+		"device_id":      strings.Repeat("d", 43),
+		"state":          strings.Repeat("s", 43),
+		"code_challenge": challenge,
+		"auth_mode":      cliAuthModeQRCode,
+	})
+	created := serveJSON(t, handler, create, http.StatusCreated)
+	requestID := created["request_id"].(string)
+
+	deny := httptest.NewRequest(http.MethodPost, "/api/v1/cli/authorization/"+requestID+"/deny", nil)
+	deny.Header.Set("Authorization", "Bearer admin-key")
+	denied := serveJSON(t, handler, deny, http.StatusOK)
+	if denied["status"] != "denied" || denied["auth_mode"] != cliAuthModeQRCode {
+		t.Fatalf("QR deny response = %#v", denied)
+	}
 }
