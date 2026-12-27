@@ -2,11 +2,14 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,6 +28,10 @@ import (
 const (
 	cliAuthorizationLifetime  = 5 * time.Minute
 	cliCodeLifetime           = 60 * time.Second
+	cliQRCodeLifetime         = 5 * time.Minute
+	cliQRCodeCallbackURI      = "urn:peerimeter:qr-code"
+	cliAuthModeBrowser        = "browser"
+	cliAuthModeQRCode         = "qr_code"
 	cliCredentialPrefix       = "pmcli_"
 	cliExchangeWindowLength   = time.Minute
 	cliExchangeAttemptLimit   = 12
@@ -39,6 +46,7 @@ const (
 var pkceValuePattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 var cliCredentialRotationIDPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
 var cliCredentialTokenPattern = regexp.MustCompile(`^pmcli_(?:[A-Za-z0-9_-]{43}|[a-fA-F0-9]{64})$`)
+var cliQRCodePattern = regexp.MustCompile(`^[0-9]{8}$`)
 
 type cliExchangeWindow struct {
 	startedAt time.Time
@@ -73,11 +81,20 @@ func (a *API) createCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 		State         string `json:"state"`
 		CodeChallenge string `json:"code_challenge"`
 		DeviceName    string `json:"device_name"`
+		AuthMode      string `json:"auth_mode,omitempty"`
 	}
 	if !decodeCLIJSON(w, r, &input) {
 		return
 	}
-	if !pkceValuePattern.MatchString(input.DeviceID) || !validLoopbackCallback(input.CallbackURI) || !pkceValuePattern.MatchString(input.State) || !pkceValuePattern.MatchString(input.CodeChallenge) {
+	isQRMode := input.AuthMode == cliAuthModeQRCode || (input.AuthMode == "" && input.CallbackURI == cliQRCodeCallbackURI)
+	if input.AuthMode != "" && input.AuthMode != cliAuthModeBrowser && input.AuthMode != cliAuthModeQRCode {
+		writeValidationError(w, http.StatusBadRequest, "CLI authorization request is invalid", validationIssue{code: "invalid_auth_mode", field: "auth_mode"})
+		return
+	}
+	if isQRMode {
+		input.CallbackURI = cliQRCodeCallbackURI
+	}
+	if !pkceValuePattern.MatchString(input.DeviceID) || (!isQRMode && !validLoopbackCallback(input.CallbackURI)) || !pkceValuePattern.MatchString(input.State) || !pkceValuePattern.MatchString(input.CodeChallenge) {
 		writeValidationError(w, http.StatusBadRequest, "CLI authorization request is invalid", validationIssue{code: "invalid_cli_authorization"})
 		return
 	}
@@ -148,7 +165,11 @@ func (a *API) getCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 		}
 		return leftName < rightName
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"request_id": request.ID, "status": request.Status, "device_name": request.DeviceName, "networks": items})
+	authMode := cliAuthModeBrowser
+	if request.CallbackURI == cliQRCodeCallbackURI {
+		authMode = cliAuthModeQRCode
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"request_id": request.ID, "status": request.Status, "device_name": request.DeviceName, "auth_mode": authMode, "networks": items})
 }
 
 func (a *API) approveCLIAuthorization(w http.ResponseWriter, r *http.Request) {
@@ -196,17 +217,41 @@ func (a *API) approveCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusGone, "CLI authorization request expired or unavailable")
 		return
 	}
+	username := a.managementUsername(r)
+	if username == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if request.CallbackURI == cliQRCodeCallbackURI {
+		code, err := randomEightDigitCode()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not approve CLI authorization")
+			return
+		}
+		expiresAt := time.Now().Add(cliQRCodeLifetime)
+		codeHash := hashCLISecret(requestID + ":" + code)
+		if err := store.ApproveCLIAuthorization(r.Context(), requestID, username, input.DeviceName, input.NetworkIDs, codeHash, expiresAt); err != nil {
+			if errors.Is(err, cliauth.ErrNotFound) {
+				writeError(w, http.StatusGone, "CLI authorization request expired or already used")
+			} else {
+				a.logger.ErrorContext(r.Context(), "approve CLI QR authorization", "error", err)
+				writeError(w, http.StatusInternalServerError, "could not approve CLI authorization")
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"auth_mode":  cliAuthModeQRCode,
+			"code":       code,
+			"expires_at": expiresAt.UTC().Format(time.RFC3339),
+		})
+		return
+	}
 	code, err := randomToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not approve CLI authorization")
 		return
 	}
 	codeHash := hashCLISecret(code)
-	username := a.managementUsername(r)
-	if username == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if err := store.ApproveCLIAuthorization(r.Context(), requestID, username, input.DeviceName, input.NetworkIDs, codeHash, time.Now().Add(cliCodeLifetime)); err != nil {
 		if errors.Is(err, cliauth.ErrNotFound) {
 			writeError(w, http.StatusGone, "CLI authorization request expired or already used")
@@ -256,6 +301,10 @@ func (a *API) denyCLIAuthorization(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if request.CallbackURI == cliQRCodeCallbackURI {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "denied", "auth_mode": cliAuthModeQRCode})
+		return
+	}
 	callback, err := url.Parse(request.CallbackURI)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not complete CLI authorization")
@@ -278,6 +327,7 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
+		RequestID   string `json:"request_id,omitempty"`
 		Code        string `json:"code"`
 		RedirectURI string `json:"redirect_uri"`
 		Verifier    string `json:"code_verifier"`
@@ -285,7 +335,15 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 	if !decodeCLIJSON(w, r, &input) {
 		return
 	}
-	if !validLoopbackCallback(input.RedirectURI) || !pkceValuePattern.MatchString(input.Verifier) || input.Code == "" || len(input.Code) > 256 {
+	isQRMode := input.RedirectURI == cliQRCodeCallbackURI
+	if isQRMode {
+		normalizedCode := normalizeCLIQRCode(input.Code)
+		if !pkceValuePattern.MatchString(input.RequestID) || !cliQRCodePattern.MatchString(normalizedCode) || !pkceValuePattern.MatchString(input.Verifier) {
+			writeError(w, http.StatusBadRequest, "CLI authorization code exchange is invalid")
+			return
+		}
+		input.Code = normalizedCode
+	} else if !validLoopbackCallback(input.RedirectURI) || !pkceValuePattern.MatchString(input.Verifier) || input.Code == "" || len(input.Code) > 256 {
 		writeError(w, http.StatusBadRequest, "CLI authorization code exchange is invalid")
 		return
 	}
@@ -301,7 +359,11 @@ func (a *API) exchangeCLIAuthCode(w http.ResponseWriter, r *http.Request) {
 	}
 	challengeBytes := sha256.Sum256([]byte(input.Verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
-	credential, err := store.ExchangeCLIAuthCode(r.Context(), hashCLISecret(input.Code), challenge, input.RedirectURI, credentialID, hashCLISecret(cliCredentialPrefix+secret), time.Now())
+	codeHash := hashCLISecret(input.Code)
+	if isQRMode {
+		codeHash = hashCLISecret(input.RequestID + ":" + input.Code)
+	}
+	credential, err := store.ExchangeCLIAuthCode(r.Context(), codeHash, challenge, input.RedirectURI, credentialID, hashCLISecret(cliCredentialPrefix+secret), time.Now())
 	if err != nil {
 		if errors.Is(err, cliauth.ErrNotFound) {
 			writeError(w, http.StatusUnauthorized, "CLI authorization code is invalid, expired, or already used")
@@ -701,6 +763,19 @@ func validLoopbackCallback(raw string) bool {
 	}
 	port, err := strconv.Atoi(parsed.Port())
 	return err == nil && port > 0 && port <= 65535 && parsed.Host != ""
+}
+
+func randomEightDigitCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%08d", n.Int64()), nil
+}
+
+func normalizeCLIQRCode(raw string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	return strings.ReplaceAll(cleaned, "-", "")
 }
 
 func hashCLISecret(value string) string {
